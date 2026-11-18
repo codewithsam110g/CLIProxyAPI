@@ -120,6 +120,10 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		return []byte(trimmed)
 	}
 
+	if coreauth.IsSessionQuotaExhausted(err) {
+		return []byte(`{"error":{"message":"Available accounts have exhausted their usage limits.","type":"usage_limit_reached","code":"usage_limit_reached"}}`)
+	}
+
 	errType := "invalid_request_error"
 	var code string
 	switch status {

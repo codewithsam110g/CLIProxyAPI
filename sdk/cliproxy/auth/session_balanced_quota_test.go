@@ -356,10 +356,28 @@ func TestSessionBalancedAllExhaustedPreservesOwnershipAndManualTargetRejected(t 
 	if err := s.RequestMove(row.ID, "b", row.Generation); err == nil {
 		t.Fatal("manual move allowed quota-stopped target")
 	}
-	if _, err := m.Execute(context.Background(), []string{"codex"}, executor.Request{Model: "reserve-model"}, balancedOptions("caller", "stopped")); statusCodeFromError(err) != 503 {
+	if _, err := m.Execute(context.Background(), []string{"codex"}, executor.Request{Model: "reserve-model"}, balancedOptions("caller", "stopped")); statusCodeFromError(err) != http.StatusTooManyRequests {
 		t.Fatalf("all stopped: %v", err)
 	}
 	if len(e.attempts) != 0 || s.Snapshot().Sessions[0].AuthID != "a" {
 		t.Fatal("all-stopped request dispatched or lost ownership")
+	}
+}
+
+func TestQF01ExhaustedAccountsThroughManager(t *testing.T) {
+	s, m, pool, e := newReserveTestManager(t)
+	_ = s
+	for _, a := range pool {
+		a.Quota = reserveObservation(time.Now(), "codex", "100", "100")
+		if _, err := m.Update(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := m.Execute(context.Background(), []string{"codex"}, executor.Request{Model: "reserve-model"}, balancedOptions("caller", "qf01"))
+	if got := statusCodeFromError(err); got != http.StatusTooManyRequests {
+		t.Fatalf("status=%d error=%v, want 429", got, err)
+	}
+	if len(e.attempts) != 0 {
+		t.Fatalf("unexpected upstream attempts: %v", e.attempts)
 	}
 }

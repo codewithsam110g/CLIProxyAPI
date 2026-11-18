@@ -119,7 +119,7 @@ func TestSessionQuotaStopSetsPendingReasonOnPinnedBinding(t *testing.T) {
 	// An exhausted window is provider-enforced: no alternative is an error that keeps ownership.
 	*f.now = f.now.Add(time.Second)
 	f.pool[0].Quota = remainingObservation(*f.now, "codex", 0, 50)
-	if _, err := f.s.Pick(context.Background(), "codex", "model", balancedOptions("caller", "pinned"), f.pool[:1]); statusCodeFromError(err) != 503 {
+	if _, err := f.s.Pick(context.Background(), "codex", "model", balancedOptions("caller", "pinned"), f.pool[:1]); statusCodeFromError(err) != 429 {
 		t.Fatalf("exhausted account without replacement must be an error: %v", err)
 	}
 	row = f.s.Snapshot().Sessions[0]

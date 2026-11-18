@@ -76,6 +76,8 @@ type sessionQuotaStop struct {
 	RemainingPercent float64   `json:"remaining_percent"`
 	ObservedAt       time.Time `json:"observed_at"`
 	ResetAt          time.Time `json:"reset_at,omitempty"`
+	ResetTrusted     bool      `json:"reset_trusted,omitempty"`
+	QuotaConfirmed   bool      `json:"quota_confirmed,omitempty"`
 	Reason           string    `json:"reason"`
 	Window           string    `json:"window,omitempty"`
 	ReservePercent   float64   `json:"reserve_percent,omitempty"`
@@ -268,7 +270,11 @@ func (s *SessionBalancedSelector) refreshQuotaStops(candidates []*Auth, now time
 		if credentialQuota {
 			old, exists := windows["confirmed"]
 			if !exists || (!old.ResetAt.IsZero() && a.Quota.NextRecoverAt.After(old.ResetAt)) {
-				windows["confirmed"] = sessionQuotaStop{ObservedAt: now, ResetAt: a.Quota.NextRecoverAt, Reason: "confirmed credential quota"}
+				windows["confirmed"] = sessionQuotaStop{ObservedAt: now, ResetAt: a.Quota.NextRecoverAt, QuotaConfirmed: true, Reason: "confirmed credential quota"}
+				changed = true
+			} else if !old.QuotaConfirmed {
+				old.QuotaConfirmed = true
+				windows["confirmed"] = old
 				changed = true
 			}
 		}
@@ -385,21 +391,27 @@ func (s *SessionBalancedSelector) recordConfirmedQuotaStop(r Result) {
 	if s.state.QuotaStops[r.AuthID] == nil {
 		s.state.QuotaStops[r.AuthID] = make(map[string]sessionQuotaStop)
 	}
+	now := s.now()
 	var reset time.Time
+	trusted := false
 	if r.RetryAfter != nil && *r.RetryAfter > 0 {
-		reset = s.now().Add(*r.RetryAfter)
+		reset = now.Add(*r.RetryAfter)
+		trusted = r.CredentialScope && reset.After(now) && reset.Sub(now) == *r.RetryAfter
 	}
 	if a := s.account(r.AuthID); a != nil {
 		for _, window := range quotaWindowObservations(a) {
-			if window.RemainingPercent <= s.reserve(window.Long) && window.ResetAt.After(s.now()) && window.ResetAt.After(reset) {
+			if window.RemainingPercent <= s.reserve(window.Long) && window.ResetAt.After(now) && window.ResetAt.After(reset) {
 				reset = window.ResetAt
+				trusted = trusted && !window.ObservedAt.IsZero() && !window.ObservedAt.After(now) && now.Sub(window.ObservedAt) <= 5*time.Minute
 			}
 		}
 	}
-	if old := s.state.QuotaStops[r.AuthID]["confirmed"]; old.ResetAt.After(s.now()) && old.ResetAt.After(reset) {
+	if old := s.state.QuotaStops[r.AuthID]["confirmed"]; old.ResetAt.After(now) && old.ResetAt.After(reset) {
 		reset = old.ResetAt
+		trusted = trusted && old.ResetTrusted && !old.ObservedAt.After(now) && now.Sub(old.ObservedAt) <= 5*time.Minute
 	}
-	s.state.QuotaStops[r.AuthID]["confirmed"] = sessionQuotaStop{ObservedAt: s.now(), ResetAt: reset, Reason: "confirmed quota exhaustion"}
+	confirmed := r.CredentialScope || s.state.QuotaStops[r.AuthID]["confirmed"].QuotaConfirmed
+	s.state.QuotaStops[r.AuthID]["confirmed"] = sessionQuotaStop{ObservedAt: now, ResetAt: reset, ResetTrusted: trusted && confirmed, QuotaConfirmed: confirmed, Reason: "confirmed quota exhaustion"}
 }
 
 // RoutingWindow is one shared quota window of an account as the router sees it.

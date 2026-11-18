@@ -461,6 +461,9 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 		}
 	}
 	if chosen == nil {
+		if err := s.exhaustedSelectionError(ctx, auths, b, now); err != nil {
+			return nil, err
+		}
 		return nil, routingError("session_capacity_unavailable", "no eligible replacement or new-session capacity is available", 503)
 	}
 	if b != nil && chosen.ID != b.AuthID {

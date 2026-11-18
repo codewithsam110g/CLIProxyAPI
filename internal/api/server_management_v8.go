@@ -14,6 +14,19 @@ func (s *Server) registerManagementV8Routes() {
 	s.engine.GET(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallbackV8)
 	s.engine.POST(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallbackV8)
 
+	portal := s.engine.Group(prefix+"/portal", s.mgmt.PortalBase(), s.portalAvailabilityMiddleware())
+	portal.POST("/login", s.mgmt.PortalLogin)
+	portal.GET("/session", s.mgmt.PortalAuth(false), s.mgmt.PortalSession)
+	portal.GET("/status", s.mgmt.PortalAuth(false), s.mgmt.PortalStatus)
+	portal.POST("/logout", s.mgmt.PortalAuth(false), s.mgmt.PortalLogout)
+	portal.GET("/users", s.mgmt.PortalAuth(true), s.mgmt.PortalUsers)
+	portal.POST("/users", s.mgmt.PortalAuth(true), s.mgmt.PortalUsers)
+	portal.PATCH("/users/:id", s.mgmt.PortalAuth(true), s.mgmt.PortalUser)
+	portal.DELETE("/users/:id", s.mgmt.PortalAuth(true), s.mgmt.PortalUser)
+	portal.PUT("/users/:id/password", s.mgmt.PortalAuth(true), s.mgmt.PortalPassword)
+	portal.GET("/account-labels", s.mgmt.PortalAuth(true), s.mgmt.PortalLabels)
+	portal.PUT("/account-labels/:id", s.mgmt.PortalAuth(true), s.mgmt.PortalLabels)
+
 	v8 := s.engine.Group(prefix)
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
 		c.Set(management.ConfigV8ContextKey, true)

@@ -441,3 +441,30 @@ func TestSessionBalancedCannotBypassPinsWithCreditsFallback(t *testing.T) {
 		t.Fatal("credits fallback can bypass pins")
 	}
 }
+
+func TestQF02CodexChildAttemptsStayOnInheritedAccount(t *testing.T) {
+	s, m, _, e := newReserveTestManager(t)
+	run := func(headers http.Header) {
+		t.Helper()
+		_, err := m.Execute(context.Background(), []string{"codex"}, executor.Request{Model: "reserve-model"}, executor.Options{Headers: headers, Metadata: map[string]any{executor.CallerScopeMetadataKey: "caller"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(http.Header{"Session-Id": {"parent"}})
+	child := http.Header{"Session-Id": {"parent"}, "Thread-Id": {"child"}}
+	run(child)
+	run(child)
+	if len(e.attempts) != 3 || e.attempts[0] != "a" || e.attempts[1] != "a" || e.attempts[2] != "a" {
+		t.Fatalf("attempts: %v", e.attempts)
+	}
+	rows := s.Snapshot().Sessions
+	if len(rows) != 2 {
+		t.Fatalf("bindings = %d, want 2", len(rows))
+	}
+	for _, row := range rows {
+		if row.Generation != 1 || row.AuthID != "a" {
+			t.Fatalf("binding: %+v", row)
+		}
+	}
+}

@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -1017,6 +1018,9 @@ func sanitizeResponsesStreamErrorNode(val any) any {
 }
 
 func responsesStreamErrorText(errMsg *interfaces.ErrorMessage, status int) string {
+	if errMsg != nil && coreauth.IsSessionQuotaExhausted(errMsg.Error) {
+		return string(handlers.BuildErrorResponseBodyWithError(status, "", errMsg.Error))
+	}
 	text := http.StatusText(status)
 	if errMsg != nil && errMsg.Error != nil && strings.TrimSpace(errMsg.Error.Error()) != "" {
 		text = strings.TrimSpace(errMsg.Error.Error())

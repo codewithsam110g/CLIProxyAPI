@@ -331,3 +331,20 @@ An account whose poll finished less than 15 seconds ago is not polled again; its
 `POST /routing/sessions/move` accepts `{"id":"binding-id","auth_id":"target-id","expected_generation":1}`. The target must be compatible, available and non-draining. The response reports pending status; migration happens only on a subsequent safe request. Stale generations and incompatible targets return 409. Missing/invalid fields return 400. Mutation endpoints return 409 when session-balanced is not enabled.
 
 See [fork policy](../FORK.md) for persistence, failure classification, polling and continuation constraints.
+
+## Read-only portal access API
+
+The v8 management portal supports named, owner-managed viewers. All endpoints below are under `/v8/management/portal` and require management to be available; remote requests follow the management remote-access policy. Responses use `Cache-Control: no-store`. Errors have the form `{"error":{"code":"...","message":"..."}}`.
+
+The owner uses the existing management credential. A viewer uses only `X-Portal-Session`; it is not an inference key or management key. A request containing both viewer and owner credential headers is rejected. Viewer headers are permitted only on `GET /session`, `GET /status`, and `POST /logout`; all other paths and methods reject them. Login takes no credential headers. CORS preflight remains available.
+
+- `POST /login`: `{username,password}` returns `{session_token,expires_at,principal}`. Incorrect credentials return `portal_authentication_failed`; throttling returns `portal_login_throttled` with `Retry-After`.
+- `GET /session`: owner or viewer returns `{principal,expires_at}`. The owner expiry is null. The principal contains `id`, `username`, `role`, and server-assigned `capabilities`.
+- `POST /logout`: viewer only; revokes that session and returns 204.
+- `GET /status`: owner or viewer returns server time, availability, truncation and up to 256 safe account rows. Each row contains an opaque ID, a portal alias or generic label, a provider category, availability, nullable model count, and quota windows with nullable values and freshness. Reads do not refresh providers or reconcile quota state. Missing state returns `portal_unavailable`.
+- Owner only: `GET /users`, `POST /users` with `{username,password}`, `PATCH /users/:id` with `{enabled}`, `PUT /users/:id/password` with `{password}`, and `DELETE /users/:id`. User responses contain only ID, username, enabled state, creation/update times and active-session count. Password reset, disable and deletion revoke existing sessions.
+- Owner only: `GET /account-labels` lists account references with private auth IDs and administrative labels, and `PUT /account-labels/:id` with `{label}` sets or clears an alias visible to viewers. Labels are limited to 64 printable characters.
+
+Usernames normalize to lowercase ASCII and passwords must contain 12–72 UTF-8 bytes. Sessions expire after eight hours; only token digests are stored. State is protected beside the configured YAML file, outside the provider auth directory, with one server owner and a durable write marker. A missing config path, unsafe storage location, unsupported platform, corrupt state, uncertain write, or competing owner makes portal access unavailable without disabling ordinary owner management. An interrupted write marker requires an operator to inspect and recover the state before portal access can resume; do not delete it blindly.
+
+Clients may retain a viewer token in tab-scoped session storage for reload continuity. Session storage is accessible to JavaScript running in the page and does not protect against XSS. Never put viewer passwords, session tokens or management credentials in URLs or logs. Viewer mode must not fetch the full owner configuration or privileged APIs.

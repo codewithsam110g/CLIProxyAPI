@@ -7,6 +7,16 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
+func TestMaskPortalSessionHeader(t *testing.T) {
+	for _, header := range []string{"X-Portal-Session", "x-portal-session", " X-PORTAL-SESSION "} {
+		for _, value := range []string{"a", "synthetic-session-value"} {
+			if got := util.MaskSensitiveHeaderValue(header, value); got != "[REDACTED]" {
+				t.Errorf("header %q was not fully redacted", header)
+			}
+		}
+	}
+}
+
 // TestMaskSensitiveQueryMasksValue covers the related half of issue #6666:
 // deleting a client API key by value passes the secret as ?value=, so the
 // request logger must mask it like other secret-bearing parameters.

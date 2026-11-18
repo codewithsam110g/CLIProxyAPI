@@ -680,6 +680,55 @@ func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, pr
 	return priorityAuths, selectorAuths, nil
 }
 
+// balancedCandidateEvidence is captured under the manager read lock after structural
+// eligibility and retry exclusions, before availability filtering. It cannot grant dispatch.
+type balancedCandidateEvidence struct {
+	id             string
+	provider       string
+	positiveWeight bool
+	blocked        bool
+	quotaOnly      bool
+}
+type balancedEvidenceKey struct{}
+
+func (m *Manager) balancedEvidence(candidates []*Auth, model string, now time.Time) []balancedCandidateEvidence {
+	result := make([]balancedCandidateEvidence, 0, len(candidates))
+	for _, a := range candidates {
+		blocked, reason, _ := isAuthBlockedForModel(a, m.selectionModelForAuth(a, model), now)
+		// A credential-wide quota block is explicit; ordinary model 429 cooldowns
+		// do not establish exhausted subscription usage.
+		quotaOnly := blocked && (reason == blockReasonCooldown || (reason == blockReasonOther && a.Quota.NextRecoverAt.IsZero())) && a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && !a.Disabled && !hasUnauthorizedAuthFailure(a)
+		if quotaOnly && ((a.LastError != nil && a.LastError.HTTPStatus != http.StatusTooManyRequests) ||
+			(a.Unavailable && (a.LastError == nil || a.NextRetryAfter.After(a.Quota.NextRecoverAt)))) {
+			quotaOnly = false
+		}
+		if quotaOnly {
+			copy := a.Clone()
+			copy.Quota.Exceeded = false
+			copy.Quota.NextRecoverAt = time.Time{}
+			copy.Unavailable = false
+			copy.NextRetryAfter = time.Time{}
+			// Remove only the credential-derived model wrapper. A preserved
+			// independent cooldown still makes this a mixed denial.
+			for key, state := range copy.ModelStates {
+				if state == nil || !state.credentialQuotaPropagated || state.Status == StatusDisabled {
+					continue
+				}
+				if state.credentialQuotaShadow != nil {
+					copy.ModelStates[key] = state.credentialQuotaShadow.cloneShallow()
+				} else {
+					delete(copy.ModelStates, key)
+				}
+			}
+			if other, _, _ := isAuthBlockedForModel(copy, m.selectionModelForAuth(copy, model), now); other {
+				quotaOnly = false
+			}
+		}
+		result = append(result, balancedCandidateEvidence{id: a.ID, provider: a.Provider, positiveWeight: authWeight(a) > 0, blocked: blocked, quotaOnly: quotaOnly})
+	}
+	return result
+}
+
 func selectionArgForSelector(selector Selector, routeModel string) string {
 	if isBuiltInSelector(selector) {
 		return ""
@@ -1902,6 +1951,10 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		return nil, nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	now := time.Now()
+	var denialEvidence []balancedCandidateEvidence
+	if balanced {
+		denialEvidence = m.balancedEvidence(candidates, model, now)
+	}
 	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, provider, model, now, schedulerAcross)
 	if errAvailable != nil {
 		m.mu.RUnlock()
@@ -1918,6 +1971,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		if balanced {
+			selectorCtx = context.WithValue(selectorCtx, balancedEvidenceKey{}, denialEvidence)
+		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
@@ -2249,6 +2305,10 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	now := time.Now()
+	var denialEvidence []balancedCandidateEvidence
+	if balanced {
+		denialEvidence = m.balancedEvidence(candidates, model, now)
+	}
 	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, "mixed", model, now, schedulerAcross)
 	if errAvailable != nil {
 		m.mu.RUnlock()
@@ -2265,6 +2325,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		if balanced {
+			selectorCtx = context.WithValue(selectorCtx, balancedEvidenceKey{}, denialEvidence)
+		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {

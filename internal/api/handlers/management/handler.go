@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/portalaccess"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -38,6 +39,8 @@ const attemptMaxIdleTime = 2 * time.Hour
 
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
+	portal                  *portalaccess.Store
+	portalThrottle          portalThrottle
 	cfg                     *config.Config
 	configFilePath          string
 	mu                      sync.Mutex
@@ -75,7 +78,12 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 	envSecret, _ := os.LookupEnv("MANAGEMENT_PASSWORD")
 	envSecret = strings.TrimSpace(envSecret)
 
+	var authDir string
+	if cfg != nil {
+		authDir = cfg.AuthDir
+	}
 	h := &Handler{
+		portal:              portalaccess.New(configFilePath, authDir),
 		cfg:                 cfg.CloneForRuntime(),
 		configFilePath:      configFilePath,
 		failedAttempts:      make(map[string]*attemptInfo),
@@ -138,6 +146,9 @@ func (h *Handler) SetConfig(cfg *config.Config) {
 		return
 	}
 	h.cfg = cloned
+	if cloned != nil && h.portal != nil {
+		h.portal.UpdateAuthDir(cloned.AuthDir)
+	}
 }
 
 // isStaleConfigFileSnapshotLocked reports whether cfg was parsed from config file
@@ -292,6 +303,10 @@ func (h *Handler) SetPostAuthPersistHook(hook coreauth.PostAuthHook) {
 // Additionally, remote access requires allow-remote-management=true.
 func (h *Handler) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if headerPresent(c.Request.Header, "X-Portal-Session") {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		c.Header("X-CPA-VERSION", buildinfo.Version)
 		c.Header("X-CPA-COMMIT", buildinfo.Commit)
 		c.Header("X-CPA-BUILD-DATE", buildinfo.BuildDate)

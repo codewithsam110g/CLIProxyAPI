@@ -300,7 +300,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsTerminalAuthError(errMsg.Error) {
+	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsSessionQuotaExhausted(errMsg.Error) {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
@@ -654,7 +654,7 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
-	if errMsg != nil && errMsg.Addon != nil {
+	if errMsg != nil && (errMsg.Addon != nil || coreauth.SafeResponseHeaders(errMsg.Error) != nil) {
 		headers := []byte(`{}`)
 		hasHeaders := false
 		for key, values := range errMsg.Addon {
@@ -667,6 +667,15 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 				return nil, errSet
 			}
 			hasHeaders = true
+		}
+		for key, values := range coreauth.SafeResponseHeaders(errMsg.Error) {
+			if len(values) > 0 {
+				headers, errSet = sjson.SetBytes(headers, key, values[0])
+				if errSet != nil {
+					return nil, errSet
+				}
+				hasHeaders = true
+			}
 		}
 		if hasHeaders {
 			payload, errSet = sjson.SetRawBytes(payload, "headers", headers)

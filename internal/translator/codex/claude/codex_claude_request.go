@@ -64,6 +64,32 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 	template, _ = sjson.SetBytes(template, "model", modelName)
 	inputItems := translatorcommon.NewRawArrayItems(rootResult.Get("messages.#").Int())
 
+	// Deferred tools (defer_loading) stay out of the top-level tools[] so the
+	// prompt-cache prefix does not change when Claude Code's ToolSearch adds
+	// discovered tools to the request. A discovered tool is sent once, as an
+	// additional_tools input item at the point where it was discovered.
+	toolsResult := rootResult.Get("tools")
+	emittedToolNames := make(map[string]struct{})
+	var deferredToolsByName map[string]gjson.Result
+	if toolsResult.IsArray() {
+		for _, tool := range toolsResult.Array() {
+			name := strings.TrimSpace(tool.Get("name").String())
+			if isClaudeWebSearchToolType(tool.Get("type").String()) || name == "" {
+				continue
+			}
+			if tool.Get("defer_loading").Bool() {
+				if deferredToolsByName == nil {
+					deferredToolsByName = make(map[string]gjson.Result)
+				}
+				if _, exists := deferredToolsByName[name]; !exists {
+					deferredToolsByName[name] = tool
+				}
+				continue
+			}
+			emittedToolNames[name] = struct{}{}
+		}
+	}
+
 	// Process system messages and convert them to input content format.
 	systemsResult := rootResult.Get("system")
 	if systemsResult.Exists() {
@@ -131,6 +157,30 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 			// Empty text is forwarded but does not count: it can hide an emptied attachment.
 			turnSendable := 0
 			bufferedSendable := 0
+
+			var turnDiscoveredTools [][]byte
+			appendDiscoveredTool := func(refName string) {
+				refName = strings.TrimSpace(refName)
+				def, exists := deferredToolsByName[refName]
+				if refName == "" || !exists {
+					return
+				}
+				if _, alreadyEmitted := emittedToolNames[refName]; alreadyEmitted {
+					return
+				}
+				emittedToolNames[refName] = struct{}{}
+				turnDiscoveredTools = append(turnDiscoveredTools, convertClaudeFunctionToolToCodex(def, toolNameMap))
+			}
+			flushDiscoveredTools := func() {
+				if len(turnDiscoveredTools) == 0 {
+					return
+				}
+				turnSendable++
+				item := []byte(`{"type":"additional_tools","role":"developer","tools":[]}`)
+				item, _ = sjson.SetRawBytes(item, "tools", translatorcommon.JoinRawArray(turnDiscoveredTools))
+				inputItems = append(inputItems, item)
+				turnDiscoveredTools = nil
+			}
 
 			flushMessage := func() {
 				if len(contentItems) > 0 {
@@ -204,14 +254,17 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 
 					switch contentType {
 					case "text":
+						flushDiscoveredTools()
 						if len(pendingSystemReminders) > 0 {
 							inputItems = append(inputItems, pendingSystemReminders...)
 							pendingSystemReminders = nil
 						}
 						appendTextContent(messageContentResult.Get("text").String())
 					case "thinking":
+						flushDiscoveredTools()
 						appendReasoningContent(messageContentResult)
 					case "image":
+						flushDiscoveredTools()
 						if len(pendingSystemReminders) > 0 {
 							inputItems = append(inputItems, pendingSystemReminders...)
 							pendingSystemReminders = nil
@@ -222,6 +275,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 							drops.Drop(contentType)
 						}
 					case "document", "container_upload":
+						flushDiscoveredTools()
 						if len(pendingSystemReminders) > 0 {
 							inputItems = append(inputItems, pendingSystemReminders...)
 							pendingSystemReminders = nil
@@ -232,6 +286,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 							drops.Drop(contentType)
 						}
 					case "tool_use":
+						flushDiscoveredTools()
 						flushMessage()
 						if id := messageContentResult.Get("id").String(); id != "" {
 							pendingToolUseIDs = append(pendingToolUseIDs, id)
@@ -249,6 +304,24 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 						}
 						functionCallMessage, _ = sjson.SetBytes(functionCallMessage, "arguments", messageContentResult.Get("input").Raw)
 						inputItems = append(inputItems, functionCallMessage)
+					case "tool_reference":
+						if len(pendingSystemReminders) > 0 {
+							inputItems = append(inputItems, pendingSystemReminders...)
+							pendingSystemReminders = nil
+						}
+						flushMessage()
+						appendDiscoveredTool(claudeToolReferenceName(messageContentResult))
+					case "tool_search_tool_result":
+						if len(pendingSystemReminders) > 0 {
+							inputItems = append(inputItems, pendingSystemReminders...)
+							pendingSystemReminders = nil
+						}
+						flushMessage()
+						for _, ref := range messageContentResult.Get("content.tool_references").Array() {
+							if ref.Get("type").String() == "tool_reference" {
+								appendDiscoveredTool(claudeToolReferenceName(ref))
+							}
+						}
 					case "tool_result":
 						flushMessage()
 						functionCallOutputMessage := []byte(`{"type":"function_call_output"}`)
@@ -258,8 +331,46 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 						if contentResult.IsArray() {
 							contentResults := contentResult.Array()
 							toolResultContentItems := make([][]byte, 0, len(contentResults))
+							hasRichToolResultItems := false
+							// Discovered tool names past the 64-character limit are
+							// shown to the model under the short name it must call.
+							rewroteToolRefName := false
+							var rewrittenToolRefs [][]byte
 							for k := 0; k < len(contentResults); k++ {
 								toolResultContentType := contentResults[k].Get("type").String()
+								if toolResultContentType == "tool_reference" {
+									part := contentResults[k]
+									refField := "tool_name"
+									refName := strings.TrimSpace(part.Get("tool_name").String())
+									if refName == "" {
+										refField = "name"
+										refName = strings.TrimSpace(part.Get("name").String())
+									}
+									appendDiscoveredTool(refName)
+									refBytes := []byte(part.Raw)
+									if short, ok := toolNameMap[refName]; ok && short != refName {
+										if updated, errSet := sjson.SetBytes(refBytes, refField, short); errSet == nil {
+											refBytes = updated
+											if !rewroteToolRefName {
+												rewroteToolRefName = true
+												rewrittenToolRefs = make([][]byte, 0, len(contentResults))
+												for prev := 0; prev < k; prev++ {
+													rewrittenToolRefs = append(rewrittenToolRefs, []byte(contentResults[prev].Raw))
+												}
+											}
+										}
+									}
+									if rewroteToolRefName {
+										rewrittenToolRefs = append(rewrittenToolRefs, refBytes)
+									}
+									toolResultContent := []byte(`{"type":"input_text","text":""}`)
+									toolResultContent, _ = sjson.SetBytes(toolResultContent, "text", string(refBytes))
+									toolResultContentItems = append(toolResultContentItems, toolResultContent)
+									continue
+								}
+								if rewroteToolRefName {
+									rewrittenToolRefs = append(rewrittenToolRefs, []byte(contentResults[k].Raw))
+								}
 								if toolResultContentType == "image" {
 									sourceResult := contentResults[k].Get("source")
 									if sourceResult.Exists() {
@@ -280,16 +391,20 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 											toolResultContent := []byte(`{"type":"input_image","image_url":""}`)
 											toolResultContent, _ = sjson.SetBytes(toolResultContent, "image_url", dataURL)
 											toolResultContentItems = append(toolResultContentItems, toolResultContent)
+											hasRichToolResultItems = true
 										}
 									}
 								} else if toolResultContentType == "text" {
 									toolResultContent := []byte(`{"type":"input_text","text":""}`)
 									toolResultContent, _ = sjson.SetBytes(toolResultContent, "text", contentResults[k].Get("text").String())
 									toolResultContentItems = append(toolResultContentItems, toolResultContent)
+									hasRichToolResultItems = true
 								}
 							}
-							if len(toolResultContentItems) > 0 {
+							if hasRichToolResultItems {
 								functionCallOutputMessage, _ = sjson.SetRawBytes(functionCallOutputMessage, "output", translatorcommon.JoinRawArray(toolResultContentItems))
+							} else if rewroteToolRefName && len(rewrittenToolRefs) == len(contentResults) {
+								functionCallOutputMessage, _ = sjson.SetBytes(functionCallOutputMessage, "output", string(translatorcommon.JoinRawArray(rewrittenToolRefs)))
 							} else {
 								functionCallOutputMessage, _ = sjson.SetBytes(functionCallOutputMessage, "output", messageContentResult.Get("content").String())
 							}
@@ -302,6 +417,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 					}
 				}
 				flushMessage()
+				flushDiscoveredTools()
 				if len(pendingSystemReminders) > 0 {
 					inputItems = append(inputItems, pendingSystemReminders...)
 					pendingSystemReminders = nil
@@ -325,12 +441,15 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 	}
 
 	// Convert tools declarations to the expected format for the Codex API.
-	toolsResult := rootResult.Get("tools")
 	hasWebSearchTool := false
 	var toolItems [][]byte
 	if toolsResult.IsArray() {
 		webSearchToolNames := buildClaudeWebSearchToolNameSet(toolsResult)
 		template, _ = sjson.SetRawBytes(template, "tool_choice", convertClaudeToolChoiceToCodex(rootResult.Get("tool_choice"), toolNameMap, webSearchToolNames))
+		forcedToolName := ""
+		if tc := rootResult.Get("tool_choice"); tc.IsObject() && tc.Get("type").String() == "tool" {
+			forcedToolName = strings.TrimSpace(tc.Get("name").String())
+		}
 		toolResults := toolsResult.Array()
 		toolItems = make([][]byte, 0, len(toolResults))
 		for i := 0; i < len(toolResults); i++ {
@@ -341,33 +460,15 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool, 
 				toolItems = append(toolItems, convertClaudeWebSearchToolToCodex(toolResult))
 				continue
 			}
-			tool := []byte(toolResult.Raw)
-			if toolResult.Get("type").Type != gjson.String || toolResult.Get("type").String() != "function" {
-				tool, _ = sjson.SetBytes(tool, "type", "function")
-			}
-			// Apply shortened name if needed
-			if v := toolResult.Get("name"); v.Exists() {
-				originalName := v.String()
-				name := originalName
-				if short, ok := toolNameMap[name]; ok {
-					name = short
-				} else {
-					name = shortenNameIfNeeded(name)
-				}
-				if v.Type != gjson.String || name != originalName {
-					tool, _ = sjson.SetBytes(tool, "name", name)
+			if toolResult.Get("defer_loading").Bool() {
+				// A deferred tool is only sent top-level when tool_choice forces
+				// it before any discovery emitted it.
+				name := strings.TrimSpace(toolResult.Get("name").String())
+				if _, alreadyEmitted := emittedToolNames[name]; alreadyEmitted || forcedToolName == "" || name != forcedToolName {
+					continue
 				}
 			}
-			tool, _ = sjson.SetRawBytes(tool, "parameters", []byte(normalizeToolParameters(toolResult.Get("input_schema").Raw)))
-			for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading"} {
-				if gjson.GetBytes(tool, path).Exists() {
-					tool, _ = sjson.DeleteBytes(tool, path)
-				}
-			}
-			if gjson.GetBytes(tool, "strict").Type != gjson.False {
-				tool, _ = sjson.SetBytes(tool, "strict", false)
-			}
-			toolItems = append(toolItems, tool)
+			toolItems = append(toolItems, convertClaudeFunctionToolToCodex(toolResult, toolNameMap))
 		}
 	}
 
@@ -585,6 +686,46 @@ func shortenNameIfNeeded(name string) string {
 	return name[:limit]
 }
 
+// convertClaudeFunctionToolToCodex converts one Claude function tool definition
+// to a Codex function tool, applying the request's short-name map.
+func convertClaudeFunctionToolToCodex(toolResult gjson.Result, toolNameMap map[string]string) []byte {
+	tool := []byte(toolResult.Raw)
+	if toolResult.Get("type").Type != gjson.String || toolResult.Get("type").String() != "function" {
+		tool, _ = sjson.SetBytes(tool, "type", "function")
+	}
+	// Apply shortened name if needed
+	if v := toolResult.Get("name"); v.Exists() {
+		originalName := v.String()
+		name := originalName
+		if short, ok := toolNameMap[name]; ok {
+			name = short
+		} else {
+			name = shortenNameIfNeeded(name)
+		}
+		if v.Type != gjson.String || name != originalName {
+			tool, _ = sjson.SetBytes(tool, "name", name)
+		}
+	}
+	tool, _ = sjson.SetRawBytes(tool, "parameters", []byte(normalizeToolParameters(toolResult.Get("input_schema").Raw)))
+	for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading"} {
+		if gjson.GetBytes(tool, path).Exists() {
+			tool, _ = sjson.DeleteBytes(tool, path)
+		}
+	}
+	if gjson.GetBytes(tool, "strict").Type != gjson.False {
+		tool, _ = sjson.SetBytes(tool, "strict", false)
+	}
+	return tool
+}
+
+// claudeToolReferenceName returns the tool named by a tool_reference block.
+func claudeToolReferenceName(ref gjson.Result) string {
+	if name := strings.TrimSpace(ref.Get("tool_name").String()); name != "" {
+		return name
+	}
+	return strings.TrimSpace(ref.Get("name").String())
+}
+
 // buildShortNameMap ensures uniqueness of shortened names within a request.
 func buildShortNameMap(names []string) map[string]string {
 	const limit = 64
@@ -631,6 +772,9 @@ func buildShortNameMap(names []string) map[string]string {
 	}
 
 	for _, n := range names {
+		if _, exists := m[n]; exists {
+			continue
+		}
 		cand := baseCandidate(n)
 		uniq := makeUnique(cand)
 		used[uniq] = struct{}{}
@@ -641,23 +785,74 @@ func buildShortNameMap(names []string) map[string]string {
 
 // buildReverseMapFromClaudeOriginalToShort builds original->short map, used to map tool_use names to short.
 func buildReverseMapFromClaudeOriginalToShort(original []byte) map[string]string {
-	tools := gjson.GetBytes(original, "tools")
-	m := map[string]string{}
-	if !tools.IsArray() {
-		return m
+	names := collectClaudeToolNamesForShortMap(original)
+	if len(names) == 0 {
+		return map[string]string{}
 	}
-	var names []string
-	arr := tools.Array()
-	for i := 0; i < len(arr); i++ {
-		n := arr[i].Get("name").String()
-		if n != "" {
-			names = append(names, n)
+	return buildShortNameMap(names)
+}
+
+// collectClaudeToolNamesForShortMap lists tool names in the order that keeps
+// short names stable across a conversation: non-deferred tools first, then
+// deferred tools in the order the conversation discovered them, then the
+// remaining deferred tools. Inserting a newly discovered deferred tool into
+// tools[] therefore never renames a tool the model already saw.
+func collectClaudeToolNamesForShortMap(original []byte) []string {
+	tools := gjson.GetBytes(original, "tools")
+	if !tools.IsArray() {
+		return nil
+	}
+	hasDeferred := bytes.Contains(original, []byte("defer_loading"))
+	var names, deferredNames []string
+	var deferredSet map[string]struct{}
+	for _, tool := range tools.Array() {
+		n := tool.Get("name").String()
+		if n == "" {
+			continue
+		}
+		if hasDeferred && tool.Get("defer_loading").Bool() {
+			deferredNames = append(deferredNames, n)
+			if deferredSet == nil {
+				deferredSet = make(map[string]struct{})
+			}
+			deferredSet[n] = struct{}{}
+			continue
+		}
+		names = append(names, n)
+	}
+	if len(deferredNames) == 0 {
+		return names
+	}
+	appendRef := func(ref gjson.Result) {
+		if ref.Get("type").String() != "tool_reference" {
+			return
+		}
+		if n := claudeToolReferenceName(ref); n != "" {
+			if _, ok := deferredSet[n]; ok {
+				names = append(names, n)
+			}
 		}
 	}
-	if len(names) > 0 {
-		m = buildShortNameMap(names)
+	for _, msg := range gjson.GetBytes(original, "messages").Array() {
+		if msg.Get("role").String() == "system" {
+			continue
+		}
+		for _, part := range msg.Get("content").Array() {
+			switch part.Get("type").String() {
+			case "tool_reference":
+				appendRef(part)
+			case "tool_search_tool_result":
+				for _, ref := range part.Get("content.tool_references").Array() {
+					appendRef(ref)
+				}
+			case "tool_result":
+				for _, ref := range part.Get("content").Array() {
+					appendRef(ref)
+				}
+			}
+		}
 	}
-	return m
+	return append(names, deferredNames...)
 }
 
 // normalizeToolParameters ensures object schemas contain at least an empty properties map,

@@ -259,6 +259,24 @@ func (e *ClaudeExecutor) supportsNativeToolSearch(toolSearch bool, auth *cliprox
 	return entry != nil && entry.NativeToolSearch
 }
 
+// pinResponsesSystemItemPlacement decides, before translation, whether the
+// Responses translator keeps mid-session system items in place as role=system
+// turns, which keeps the prompt-cache prefix of earlier turns stable. The turn
+// needs the cloaked Claude Code wire and a model that accepts it. Strict
+// cloaking drops every caller system instruction and rebuild_mid_system_message
+// folds the turns into the system field, so both keep the top-level path, as
+// does an uncloaked request, which forwards the caller's payload shape.
+func (e *ClaudeExecutor) pinResponsesSystemItemPlacement(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, upstreamModel string, policy claudeWirePolicy, settings claudeCloakSettings) context.Context {
+	if from != sdktranslator.FormatOpenAIResponse {
+		return ctx
+	}
+	inPlace := policy.Cloak &&
+		!settings.strictMode &&
+		!util.IsClaudeLegacySystemReminderModel(upstreamModel) &&
+		!rebuildMidSystemMessageEnabled(e.cfg, auth)
+	return responsesclaude.WithTopLevelSystemItems(ctx, !inPlace)
+}
+
 // applyNativeToolSearchFallback removes Codex tool_search from a Responses
 // request before translation when the credential cannot use native tool
 // search, so the translated body matches the pre-tool-search translation.

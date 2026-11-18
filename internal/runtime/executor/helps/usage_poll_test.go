@@ -183,7 +183,7 @@ func TestClaudeProbeRequestShapeAndMapping(t *testing.T) {
 	}
 	req := seen.Load()
 	if req.path != "GET /api/oauth/usage" || req.header.Get("Authorization") != "Bearer synthetic-claude-token" ||
-		req.header.Get("anthropic-beta") != "oauth-2025-04-20" || req.header.Get("User-Agent") != "claude-cli/2.1.280 (external, cli)" {
+		req.header.Get("anthropic-beta") != "oauth-2025-04-20" || req.header.Get("User-Agent") != "claude-cli/2.1.321 (external, cli)" {
 		t.Fatalf("request: %s %v", req.path, req.header)
 	}
 	if signals["Anthropic-Ratelimit-Unified-5h-Utilization"] != "0.03" || signals["Anthropic-Ratelimit-Unified-5h-Reset"] != "1792665000" || signals["Anthropic-Ratelimit-Unified-7d-Utilization"] != "0.5" {

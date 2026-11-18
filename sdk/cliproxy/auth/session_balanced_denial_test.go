@@ -360,3 +360,53 @@ func TestQF01CredentialQuotaDoesNotHideDisabledModel(t *testing.T) {
 		t.Fatalf("disabled model: %v", err)
 	}
 }
+
+// A Claude 429 that the executor classified as model-scoped (for example a
+// Fable-only weekly rejection without 5h headers) must neither stop the account
+// nor migrate its sessions, even when the message mentions a weekly limit.
+// A credential-scoped Claude 429 still confirms account quota exhaustion.
+func TestSessionBalancedClaudeModelScoped429KeepsAccount(t *testing.T) {
+	pool := []*Auth{{ID: "a", Provider: "claude"}, {ID: "b", Provider: "claude"}}
+	pick := func(t *testing.T, s *SessionBalancedSelector, o executor.Options) *Auth {
+		t.Helper()
+		a, err := s.Pick(context.Background(), "claude", "claude-opus-5-5", o, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	modelScoped := &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your weekly limit for Claude Fable 5.2."}}`}
+
+	t.Run("model scoped", func(t *testing.T) {
+		s := NewSessionBalancedSelector("", time.Hour)
+		defer s.Stop()
+		s.accounts = func() []*Auth { return pool }
+		o := balancedOptions("caller", "s")
+		first := pick(t, s, o)
+		s.OnResult(Result{AuthID: first.ID, Provider: "claude", Model: "claude-fable-5-2", Error: modelScoped, Options: o})
+		if stops := s.state.QuotaStops[first.ID]; len(stops) != 0 {
+			t.Fatalf("model-scoped 429 recorded account stops: %+v", stops)
+		}
+		if s.confirmedQuotaExhausted(first.ID, "claude") {
+			t.Fatal("model-scoped 429 confirmed account exhaustion")
+		}
+		if got := pick(t, s, balancedOptions("caller", "s")); got.ID != first.ID {
+			t.Fatalf("model-scoped 429 moved the session from %s to %s", first.ID, got.ID)
+		}
+	})
+
+	t.Run("credential scoped", func(t *testing.T) {
+		s := NewSessionBalancedSelector("", time.Hour)
+		defer s.Stop()
+		s.accounts = func() []*Auth { return pool }
+		o := balancedOptions("caller", "s")
+		first := pick(t, s, o)
+		s.OnResult(Result{AuthID: first.ID, Provider: "claude", Model: "claude-opus-5-5", Error: &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rate limited"}, CredentialScope: true, Options: o})
+		if !s.confirmedQuotaExhausted(first.ID, "claude") {
+			t.Fatal("credential-scoped Claude 429 did not confirm account exhaustion")
+		}
+		if got := pick(t, s, balancedOptions("caller", "s")); got.ID == first.ID {
+			t.Fatal("credential-scoped Claude 429 did not migrate the session")
+		}
+	})
+}

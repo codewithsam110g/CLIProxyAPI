@@ -312,7 +312,7 @@ Report what actually happened, not what you intended. When you say something is 
 
 func checkSystemInstructionsWithMode(payload []byte, strictMode bool, keepCallerSystemTopLevel ...bool) []byte {
 	keepAtTopLevel := len(keepCallerSystemTopLevel) > 0 && keepCallerSystemTopLevel[0]
-	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.280", "cli", "", keepAtTopLevel)
+	return checkSystemInstructionsWithSigningMode(payload, strictMode, false, "2.1.321", "cli", "", keepAtTopLevel)
 }
 
 // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
@@ -517,39 +517,8 @@ func relocateClaudeSystemPromptForCountTokensWithPolicy(payload []byte, strictMo
 	return insertClaudeMidConversationSystemBlocks(payload, forwardedSystemBlocks, isExplicit)
 }
 
-// claudeLegacySystemReminderModels lists the official Anthropic model IDs and
-// aliases that reject a mid-conversation role=system message. Entries mirror the
-// "claude" provider in internal/registry/models/models.json plus Anthropic's own
-// bare and "-latest" aliases. Other providers' synthetic IDs do not belong here.
-var claudeLegacySystemReminderModels = map[string]struct{}{
-	"claude-3-5-haiku-20241022":  {},
-	"claude-3-5-haiku-latest":    {},
-	"claude-3-7-sonnet-20250219": {},
-	"claude-3-7-sonnet-latest":   {},
-	"claude-haiku-4-5":           {},
-	"claude-haiku-4-5-20251001":  {},
-	"claude-opus-4":              {},
-	"claude-opus-4-20250514":     {},
-	"claude-opus-4-1":            {},
-	"claude-opus-4-1-20250805":   {},
-	"claude-opus-4-5":            {},
-	"claude-opus-4-5-20251101":   {},
-	"claude-opus-4-6":            {},
-	"claude-opus-4-7":            {},
-	"claude-sonnet-4":            {},
-	"claude-sonnet-4-20250514":   {},
-	"claude-sonnet-4-5":          {},
-	"claude-sonnet-4-5-20250929": {},
-	"claude-sonnet-4-6":          {},
-}
-
 func claudeUsesLegacySystemReminder(payload []byte) bool {
-	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
-	if slash := strings.LastIndexByte(model, '/'); slash >= 0 {
-		model = model[slash+1:]
-	}
-	_, legacy := claudeLegacySystemReminderModels[model]
-	return legacy
+	return util.IsClaudeLegacySystemReminderModel(gjson.GetBytes(payload, "model").String())
 }
 
 // claudeCallerSystemBlockError reports a caller system block that Claude cannot
@@ -1931,12 +1900,146 @@ const claudeCacheControlTTL1h = "1h"
 // suppress system/latest-user breakpoints. Callers still run enforceCacheControlLimit.
 // See: https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching
 func ensureCacheControl(payload []byte) []byte {
+	payload, materializedInMessages := materializeTopLevelCacheControl(payload)
 	if !claudePayloadHasCacheableSystem(payload) {
 		payload = injectToolsCacheControl(payload)
 	}
 	payload = injectSystemCacheControl(payload)
-	payload = injectMessagesCacheControl(payload)
+	if !materializedInMessages {
+		payload = injectMessagesCacheControl(payload)
+	}
 	return payload
+}
+
+func isBareEphemeralClaudeCacheControl(cc gjson.Result) bool {
+	return isValidClaudeCacheControl(cc) && len(cc.Map()) == 1
+}
+
+func buildTextBlockWithRawCacheControl(text, rawCC string) string {
+	if rawCC == "" {
+		return buildTextBlock(text, nil)
+	}
+	return `{"type":"text","text":` + marshalJSONStringWithoutHTMLEscape(text) + `,"cache_control":` + rawCC + `}`
+}
+
+// applyTopLevelCacheControlToBlock puts the top-level marker on the block at
+// blockPath, unless the block already carries a marker at least as specific,
+// and removes the top-level field.
+func applyTopLevelCacheControlToBlock(payload []byte, blockPath string, topCC gjson.Result) ([]byte, bool) {
+	ccPath := blockPath + ".cache_control"
+	existingCC := gjson.GetBytes(payload, ccPath)
+	if !isValidClaudeCacheControl(existingCC) || (isBareEphemeralClaudeCacheControl(existingCC) && !isBareEphemeralClaudeCacheControl(topCC)) {
+		updated, errSet := sjson.SetRawBytes(payload, ccPath, []byte(topCC.Raw))
+		if errSet != nil {
+			return payload, false
+		}
+		payload = updated
+	}
+	updated, errDel := sjson.DeleteBytes(payload, "cache_control")
+	if errDel != nil {
+		return payload, false
+	}
+	return updated, true
+}
+
+// replaceStringContentWithTopLevelCacheControl turns the non-empty string at
+// contentPath into one text block carrying the top-level marker and removes the
+// top-level field.
+func replaceStringContentWithTopLevelCacheControl(payload []byte, contentPath, text string, topCC gjson.Result) ([]byte, bool) {
+	updated, errSet := sjson.SetRawBytes(payload, contentPath, []byte("["+buildTextBlockWithRawCacheControl(text, topCC.Raw)+"]"))
+	if errSet != nil {
+		return payload, false
+	}
+	updated, errDel := sjson.DeleteBytes(updated, "cache_control")
+	if errDel != nil {
+		return payload, false
+	}
+	return updated, true
+}
+
+// materializeTopLevelCacheControl moves a top-level cache_control (Anthropic
+// automatic prompt caching) onto the last cacheable block of the request and
+// removes the top-level field, so it counts toward the 4-breakpoint limit and
+// takes part in TTL normalization and upgrades without duplicating the final
+// breakpoint. The message target follows injectMessagesCacheControl. The second
+// result reports whether the marker landed in messages, which then already hold
+// the rolling breakpoint.
+func materializeTopLevelCacheControl(payload []byte) ([]byte, bool) {
+	topCC := gjson.GetBytes(payload, "cache_control")
+	if !isValidClaudeCacheControl(topCC) {
+		return payload, false
+	}
+
+	if messages := gjson.GetBytes(payload, "messages"); messages.IsArray() {
+		lastMessageIndex := int(messages.Get("#").Int()) - 1
+		lastEligibleIndex := -1
+		messages.ForEach(func(index, message gjson.Result) bool {
+			if role := message.Get("role").String(); role != "user" && role != "assistant" {
+				return true
+			}
+			if claudeMessageEligibleForRollingCache(message) {
+				lastEligibleIndex = int(index.Int())
+			}
+			return true
+		})
+		if lastEligibleIndex >= 0 {
+			finalMessage := messages.Get(fmt.Sprintf("%d", lastMessageIndex))
+			finalContent := finalMessage.Get("content")
+			if finalMessage.Get("role").String() == "system" && finalContent.Type == gjson.String && strings.TrimSpace(finalContent.String()) != "" {
+				if updated, ok := replaceStringContentWithTopLevelCacheControl(payload, fmt.Sprintf("messages.%d.content", lastMessageIndex), finalContent.String(), topCC); ok {
+					return updated, true
+				}
+			}
+			eligible := messages.Get(fmt.Sprintf("%d", lastEligibleIndex))
+			content := eligible.Get("content")
+			if content.IsArray() {
+				if target := lastCacheableClaudeMessageContentBlockIndex(eligible); target >= 0 {
+					if updated, ok := applyTopLevelCacheControlToBlock(payload, fmt.Sprintf("messages.%d.content.%d", lastEligibleIndex, target), topCC); ok {
+						return updated, true
+					}
+				}
+			} else if content.Type == gjson.String && strings.TrimSpace(content.String()) != "" {
+				if updated, ok := replaceStringContentWithTopLevelCacheControl(payload, fmt.Sprintf("messages.%d.content", lastEligibleIndex), content.String(), topCC); ok {
+					return updated, true
+				}
+			}
+		}
+	}
+
+	system := gjson.GetBytes(payload, "system")
+	if system.IsArray() {
+		if lastSysIdx := lastCacheableClaudeSystemIndex(system); lastSysIdx >= 0 {
+			updated, _ := applyTopLevelCacheControlToBlock(payload, fmt.Sprintf("system.%d", lastSysIdx), topCC)
+			return updated, false
+		}
+	} else if system.Type == gjson.String && strings.TrimSpace(system.String()) != "" {
+		updated, _ := replaceStringContentWithTopLevelCacheControl(payload, "system", system.String(), topCC)
+		return updated, false
+	}
+
+	if tools := gjson.GetBytes(payload, "tools"); tools.IsArray() {
+		lastEligibleToolIndex := -1
+		tools.ForEach(func(index, tool gjson.Result) bool {
+			if !tool.Get("defer_loading").Bool() {
+				lastEligibleToolIndex = int(index.Int())
+			}
+			return true
+		})
+		if lastEligibleToolIndex >= 0 {
+			updated, _ := applyTopLevelCacheControlToBlock(payload, fmt.Sprintf("tools.%d", lastEligibleToolIndex), topCC)
+			return updated, false
+		}
+	}
+	return payload, false
+}
+
+// claudeCacheControlPath returns the cache_control path of the block at path;
+// the empty path is the request's top-level cache_control.
+func claudeCacheControlPath(path string) string {
+	if path == "" {
+		return "cache_control"
+	}
+	return path + ".cache_control"
 }
 
 // claudePayloadHasCacheableSystem reports whether the payload has a system prompt
@@ -2020,7 +2123,7 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 			upgraded += `,"scope":` + scope.Raw
 		}
 		upgraded += "}"
-		updated, errSet := sjson.SetRawBytes(payload, path+".cache_control", []byte(upgraded))
+		updated, errSet := sjson.SetRawBytes(payload, claudeCacheControlPath(path), []byte(upgraded))
 		if errSet != nil {
 			return
 		}
@@ -2046,7 +2149,7 @@ func stripClaudeCacheControlTTL(payload []byte) []byte {
 		if !cacheControl.IsObject() || !cacheControl.Get("ttl").Exists() {
 			return
 		}
-		updated, errDel := sjson.DeleteBytes(payload, path+".cache_control.ttl")
+		updated, errDel := sjson.DeleteBytes(payload, claudeCacheControlPath(path)+".ttl")
 		if errDel != nil {
 			return
 		}
@@ -2058,7 +2161,9 @@ func stripClaudeCacheControlTTL(payload []byte) []byte {
 }
 
 // forEachClaudeCacheControlBlock walks every block that can carry cache_control
-// in Anthropic's evaluation order: tools, then system, then messages.
+// in Anthropic's evaluation order: tools, then system, then messages, and last
+// the request root (path "") for a top-level cache_control that was not
+// materialized onto a block.
 func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, block gjson.Result)) {
 	if tools := gjson.GetBytes(payload, "tools"); tools.IsArray() {
 		tools.ForEach(func(idx, item gjson.Result) bool {
@@ -2084,6 +2189,9 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 			})
 			return true
 		})
+	}
+	if root := gjson.ParseBytes(payload); root.Get("cache_control").Exists() {
+		visit("", root)
 	}
 }
 
@@ -2176,6 +2284,11 @@ func countCacheControls(payload []byte) int {
 		})
 	}
 
+	// A top-level cache_control (automatic prompt caching) is one more breakpoint.
+	if isValidClaudeCacheControl(gjson.GetBytes(payload, "cache_control")) {
+		count++
+	}
+
 	return count
 }
 
@@ -2212,7 +2325,7 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 		if !seen5m {
 			return
 		}
-		ttlPath := path + ".cache_control.ttl"
+		ttlPath := claudeCacheControlPath(path) + ".ttl"
 		updated, errDel := sjson.DeleteBytes(payload, ttlPath)
 		if errDel != nil {
 			return
@@ -2250,6 +2363,10 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 			})
 			return true
 		})
+	}
+
+	if root := gjson.ParseBytes(payload); root.Get("cache_control").Exists() {
+		processBlock("", root)
 	}
 
 	if !modified {
@@ -2439,7 +2556,15 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 			return true
 		})
 	}
+	if excess <= 0 {
+		return payload
+	}
 
+	if isValidClaudeCacheControl(gjson.GetBytes(payload, "cache_control")) {
+		if updated, errDel := sjson.DeleteBytes(payload, "cache_control"); errDel == nil {
+			payload = updated
+		}
+	}
 	return payload
 }
 

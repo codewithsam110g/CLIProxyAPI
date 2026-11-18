@@ -527,6 +527,16 @@ func confirmedSessionFailure(r Result) string {
 		return "account authentication failed"
 	}
 	if status == 429 {
+		// The Claude executor classifies every 429 from the unified rate-limit
+		// headers. A Claude 429 that is not credential-scoped is model-scoped
+		// (for example a Fable-only weekly rejection) and must not stop the
+		// account for its other models, whatever the message text says.
+		if strings.EqualFold(strings.TrimSpace(r.Provider), "claude") {
+			if r.CredentialScope {
+				return "confirmed credential quota"
+			}
+			return ""
+		}
 		for _, marker := range []string{"usage_limit_reached", "insufficient_quota", "quota_exceeded", "weekly limit", "weekly_limit", "subscription limit", "five_hour", "five-hour", "7-day", "7d limit"} {
 			if strings.Contains(text, marker) {
 				return "confirmed quota exhaustion"

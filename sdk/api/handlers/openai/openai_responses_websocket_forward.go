@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -185,9 +186,17 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// In Codex duplex mode the executor owns connection termination:
 				// payload errors after response.created are recoverable events;
 				// StreamChunk.Err still arrives through errs and closes the socket.
-				preserveErrorEvent := responseStarted && opts.duplexStream != nil && opts.duplexStream()
+				// Known credential quota/cooldown errors are not recoverable on the
+				// same socket and must still consult the replay guard.
+				preserveErrorEvent := false
+				var eventErrMsg *interfaces.ErrorMessage
+				if eventType == wsEventTypeError {
+					eventErrMsg = responsesWebsocketErrorMessageFromPayload(payloads[i])
+					preserveErrorEvent = responseStarted && opts.duplexStream != nil && opts.duplexStream() &&
+						(eventErrMsg == nil || !isResponsesWebsocketQuotaOrCooldownError(eventErrMsg.Error))
+				}
 				if eventType == wsEventTypeError && !preserveErrorEvent {
-					payloadErrMsg = responsesWebsocketErrorMessageFromPayload(payloads[i])
+					payloadErrMsg = eventErrMsg
 					if h != nil {
 						h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
 					}
@@ -717,4 +726,41 @@ func writeResponsesWebsocketError(writer *responsesWebsocketWriter, wsTimelineLo
 		return nil, errBuild
 	}
 	return payload, writeResponsesWebsocketPayload(writer, wsTimelineLog, payload, time.Now())
+}
+
+// isResponsesWebsocketQuotaOrCooldownError reports a credential quota or
+// cooldown error, which the same upstream socket cannot recover from.
+func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type modelCooldownMarker interface {
+		IsModelCooldown() bool
+	}
+	var mcm modelCooldownMarker
+	if errors.As(err, &mcm) && mcm != nil && mcm.IsModelCooldown() {
+		return true
+	}
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown") {
+		return true
+	}
+	body := strings.TrimSpace(err.Error())
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	if body == "" || !gjson.Valid(body) {
+		return false
+	}
+	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type", "error.code", "code", "response.error.code", "body.error.code"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String())) {
+		case "usage_limit_reached", "model_cooldown":
+			return true
+		}
+	}
+	return false
 }

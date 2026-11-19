@@ -178,7 +178,7 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	entrypoint, agentSDKVersion := parseClaudeCodeUserAgentDetails(userAgent)
 	subclient := claudeSubclientForEntrypoint(entrypoint, cfg)
 	detection := ClaudeCodeRequestDetection{
-		XAppCLI:         headerValue(headers, "X-App") == "cli",
+		XAppCLI:         isNativeClaudeXApp(headerValue(headers, "X-App")),
 		UserAgent:       plausibleClaudeCodeUserAgent(userAgent, cfg),
 		BetasPresent:    headerContainsClaudeCodeBeta(headers),
 		Entrypoint:      entrypoint,
@@ -199,6 +199,15 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 			measuredClaudeCodeHaiku55HelperSessionMatches(headers, payload) &&
 			measuredClaudeCodeBillingAndIdentityMatch(payload, entrypoint))
 	return detection
+}
+
+func isNativeClaudeXApp(value string) bool {
+	switch value {
+	case "cli", "cli-bg":
+		return true
+	default:
+		return false
+	}
 }
 
 func claudeCodeHelperBetaProfile(redactThinking bool, trailing ...string) string {

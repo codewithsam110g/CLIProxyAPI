@@ -388,7 +388,11 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 				return nil, routingError("session_state_unavailable", "session migration could not be persisted", 503)
 			}
 		} else {
-			return nil, routingError("session_account_unavailable", "the pinned account is temporarily unavailable; retry this session on the same account", 503)
+			var recoverAt time.Time
+			if item, ok := evidenceFor(ctx, b.AuthID); ok {
+				recoverAt, _, _, _ = s.accountRecovery(item, now)
+			}
+			return nil, timedRoutingError("session_account_unavailable", "the pinned account is temporarily unavailable; retry this session on the same account.", 503, recoverAt, now)
 		}
 	}
 	if b != nil && b.PendingReason != "" && (gjson.GetBytes(opts.OriginalRequest, "previous_response_id").String() != "" || pinnedAuthIDFromMetadata(opts.Metadata) != "") {
@@ -410,7 +414,11 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 	} else if b == nil && parentBinding != nil && isSubagentSession(primary, parent) && (s.quotaStopReason(parentBinding.AuthID) == "" || (!s.quotaExhausted(parentBinding.AuthID) && !hasRoomOutsideReserve("", parentBinding.Provider))) {
 		chosen = pickByID(parentBinding.AuthID)
 		if chosen == nil {
-			return nil, routingError("session_account_unavailable", "the parent session account is unavailable", 503)
+			var recoverAt time.Time
+			if item, ok := evidenceFor(ctx, parentBinding.AuthID); ok {
+				recoverAt, _, _, _ = s.accountRecovery(item, now)
+			}
+			return nil, timedRoutingError("session_account_unavailable", "the parent session account is unavailable.", 503, recoverAt, now)
 		}
 		reason = "parent session"
 	} else {
@@ -464,7 +472,8 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 		if err := s.exhaustedSelectionError(ctx, auths, b, now); err != nil {
 			return nil, err
 		}
-		return nil, routingError("session_capacity_unavailable", "no eligible replacement or new-session capacity is available", 503)
+		soonest, _ := s.soonestRecovery(s.dispatchEvidence(ctx, auths), b, now)
+		return nil, timedRoutingError("session_capacity_unavailable", "no eligible replacement or new-session capacity is available.", 503, soonest, now)
 	}
 	if b != nil && chosen.ID != b.AuthID {
 		// Delta continuations belong to the previous upstream account. Never replay them blindly.

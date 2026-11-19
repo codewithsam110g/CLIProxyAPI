@@ -547,6 +547,11 @@ func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claud
 		}
 	}
 	errType, message := claudeErrorDetailFromText(status, errText)
+	if msg != nil && coreauth.IsSessionQuotaExhausted(msg.Error) {
+		errType, message = "rate_limit_error", coreauth.SessionQuotaDenialMessage(msg.Error)
+	} else if text, ok := sessionCapacityMessage(msg); ok {
+		message = text
+	}
 	response := claudeErrorResponse{
 		Type: "error",
 		Error: claudeErrorDetail{
@@ -593,8 +598,16 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 		return
 	}
 	if msg != nil && msg.Error != nil {
-		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
+		safe := coreauth.SafeResponseHeaders(msg.Error)
+		for _, value := range safe.Values("Retry-After") {
 			c.Writer.Header().Add("Retry-After", value)
+		}
+		// A local usage-limit denial also carries Anthropic's unified rate-limit
+		// headers, which Claude Code reads to report when the limit resets.
+		for _, name := range []string{"Anthropic-Ratelimit-Unified-Status", "Anthropic-Ratelimit-Unified-Reset", "Anthropic-Ratelimit-Unified-Representative-Claim"} {
+			if value := safe.Get(name); value != "" {
+				c.Writer.Header().Set(name, value)
+			}
 		}
 	}
 	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
@@ -716,4 +729,21 @@ func appendClaudeAPIResponse(c *gin.Context, data []byte) {
 		}
 	}
 	c.Set("API_RESPONSE", bytes.Clone(data))
+}
+
+// sessionCapacityMessage returns the readable message of a session routing
+// failure meaning no account can serve right now, without its code prefix.
+func sessionCapacityMessage(msg *interfaces.ErrorMessage) (string, bool) {
+	if msg == nil || msg.Error == nil {
+		return "", false
+	}
+	var routingErr *coreauth.Error
+	if !errors.As(msg.Error, &routingErr) || routingErr == nil || routingErr.Message == "" {
+		return "", false
+	}
+	switch routingErr.Code {
+	case "session_account_unavailable", "session_capacity_unavailable", "session_target_unavailable":
+		return routingErr.Message, true
+	}
+	return "", false
 }

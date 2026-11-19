@@ -688,13 +688,14 @@ type balancedCandidateEvidence struct {
 	positiveWeight bool
 	blocked        bool
 	quotaOnly      bool
+	recoverAt      time.Time // end of the block, zero when unknown or open-ended
 }
 type balancedEvidenceKey struct{}
 
 func (m *Manager) balancedEvidence(candidates []*Auth, model string, now time.Time) []balancedCandidateEvidence {
 	result := make([]balancedCandidateEvidence, 0, len(candidates))
 	for _, a := range candidates {
-		blocked, reason, _ := isAuthBlockedForModel(a, m.selectionModelForAuth(a, model), now)
+		blocked, reason, recoverAt := isAuthBlockedForModel(a, m.selectionModelForAuth(a, model), now)
 		// A credential-wide quota block is explicit; ordinary model 429 cooldowns
 		// do not establish exhausted subscription usage.
 		quotaOnly := blocked && (reason == blockReasonCooldown || (reason == blockReasonOther && a.Quota.NextRecoverAt.IsZero())) && a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && !a.Disabled && !hasUnauthorizedAuthFailure(a)
@@ -724,7 +725,7 @@ func (m *Manager) balancedEvidence(candidates []*Auth, model string, now time.Ti
 				quotaOnly = false
 			}
 		}
-		result = append(result, balancedCandidateEvidence{id: a.ID, provider: a.Provider, positiveWeight: authWeight(a) > 0, blocked: blocked, quotaOnly: quotaOnly})
+		result = append(result, balancedCandidateEvidence{id: a.ID, provider: a.Provider, positiveWeight: authWeight(a) > 0, blocked: blocked, quotaOnly: quotaOnly, recoverAt: recoverAt})
 	}
 	return result
 }

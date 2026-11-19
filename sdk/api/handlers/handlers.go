@@ -6,7 +6,9 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"reflect"
@@ -51,6 +53,11 @@ type ErrorDetail struct {
 
 	// Retryable optionally indicates whether a retry might fix the issue automatically.
 	Retryable *bool `json:"retryable,omitempty"`
+
+	// ResetsAt and ResetsInSeconds give the soonest known usage-limit reset of a
+	// local quota denial, in the fields OpenAI's usage_limit_reached error uses.
+	ResetsAt        int64 `json:"resets_at,omitempty"`
+	ResetsInSeconds int64 `json:"resets_in_seconds,omitempty"`
 }
 
 const idempotencyKeyMetadataKey = "idempotency_key"
@@ -121,7 +128,34 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	}
 
 	if coreauth.IsSessionQuotaExhausted(err) {
+		detail := ErrorDetail{
+			Message: coreauth.SessionQuotaDenialMessage(err),
+			Type:    "usage_limit_reached",
+			Code:    "usage_limit_reached",
+		}
+		if resetAt, ok := coreauth.SessionQuotaDenialReset(err); ok {
+			detail.ResetsAt = resetAt.Unix()
+			if seconds := int64(math.Ceil(time.Until(resetAt).Seconds())); seconds > 0 {
+				detail.ResetsInSeconds = seconds
+			}
+		}
+		if payload, errMarshal := json.Marshal(ErrorResponse{Error: detail}); errMarshal == nil {
+			return payload
+		}
 		return []byte(`{"error":{"message":"Available accounts have exhausted their usage limits.","type":"usage_limit_reached","code":"usage_limit_reached"}}`)
+	}
+
+	// Session routing failures carry their own code and readable message,
+	// including any expected recovery time, instead of a generic server error.
+	var routingErr *coreauth.Error
+	if errors.As(err, &routingErr) && routingErr != nil && isSessionCapacityCode(routingErr.Code) && routingErr.Message != "" {
+		errType := "server_error"
+		if status < http.StatusInternalServerError {
+			errType = "invalid_request_error"
+		}
+		if payload, errMarshal := json.Marshal(ErrorResponse{Error: ErrorDetail{Message: routingErr.Message, Type: errType, Code: routingErr.Code}}); errMarshal == nil {
+			return payload
+		}
 	}
 
 	errType := "invalid_request_error"
@@ -759,3 +793,14 @@ func appendAPIResponse(c *gin.Context, data []byte) {
 // APIHandlerCancelFunc is a function type for canceling an API handler's context.
 // It can optionally accept parameters, which are used for logging the response.
 type APIHandlerCancelFunc func(params ...interface{})
+
+// isSessionCapacityCode reports the session routing failures that mean no
+// account can serve the session right now, as opposed to protocol signals such
+// as session_reconnect_required.
+func isSessionCapacityCode(code string) bool {
+	switch code {
+	case "session_account_unavailable", "session_capacity_unavailable", "session_target_unavailable":
+		return true
+	}
+	return false
+}

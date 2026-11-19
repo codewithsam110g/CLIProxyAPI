@@ -285,6 +285,10 @@ func SafeResponseHeaders(err error) http.Header {
 	if errors.As(err, &quota) && quota != nil {
 		return quota.Headers()
 	}
+	var timed *sessionRetryAfterError
+	if errors.As(err, &timed) && timed != nil {
+		return timed.Headers()
+	}
 	var busy *HomeConcurrencyBusyError
 	if errors.As(err, &busy) && busy != nil {
 		return busy.SafeResponseHeaders()

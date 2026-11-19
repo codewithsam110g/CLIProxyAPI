@@ -22,10 +22,16 @@ func TestQF01QuotaWindowsAndExclusions(t *testing.T) {
 			want           int
 			hint           string
 		}{
+			// The hint is the soonest known reset: an account recovers when its
+			// latest exhausted window resets, and accounts without a known reset
+			// do not hide the others' known resets.
 			{name: "all windows and alternatives", resetA: [2]int{10, 30}, resetB: [2]int{20, 25}, want: 429, hint: "25"},
-			{name: "unknown window", resetA: [2]int{10, 0}, resetB: [2]int{20, 25}, want: 429},
-			{name: "stale observation", resetA: [2]int{10, 30}, resetB: [2]int{20, 25}, stale: true, want: 429},
-			{name: "unrelated availability block", resetA: [2]int{10, 30}, resetB: [2]int{20, 25}, blocked: true, want: 503},
+			{name: "unknown window", resetA: [2]int{10, 0}, resetB: [2]int{20, 25}, want: 429, hint: "25"},
+			// A future reset stays valid after its observation ages.
+			{name: "stale observation", resetA: [2]int{10, 30}, resetB: [2]int{20, 25}, stale: true, want: 429, hint: "25"},
+			// Still a capacity failure, not quota exhaustion; the block without a
+			// known end is skipped and the other account's reset is the hint.
+			{name: "unrelated availability block", resetA: [2]int{10, 30}, resetB: [2]int{20, 25}, blocked: true, want: 503, hint: "30"},
 		} {
 			t.Run(provider+"/"+tc.name, func(t *testing.T) {
 				s := NewSessionBalancedSelector("", time.Hour)

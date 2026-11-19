@@ -37,10 +37,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) != "error" {
 		return nil, false
 	}
-	status := int(gjson.GetBytes(payload, "status").Int())
-	if status == 0 {
-		status = int(gjson.GetBytes(payload, "status_code").Int())
-	}
+	status := codexWebsocketErrorStatus(payload)
 	if status <= 0 {
 		return nil, false
 	}
@@ -66,14 +63,33 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 }
 
 func clearCodexReasoningReplayOnWebsocketError(ctx context.Context, scope codexReasoningReplayScope, payload []byte) error {
-	status := int(gjson.GetBytes(payload, "status").Int())
-	if status == 0 {
-		status = int(gjson.GetBytes(payload, "status_code").Int())
-	}
+	status := codexWebsocketErrorStatus(payload)
 	if status <= 0 {
 		return nil
 	}
 	return clearCodexReasoningReplayOnInvalidSignature(ctx, scope, status, buildCodexWebsocketErrorPayload(payload, status))
+}
+
+// codexWebsocketErrorStatus reads the HTTP status of a Codex WebSocket error
+// event: top level first, then the nested body/error/response fields some
+// error events carry instead. Nested values must be an HTTP error status.
+func codexWebsocketErrorStatus(payload []byte) int {
+	for _, path := range []string{"status", "status_code"} {
+		if status := int(gjson.GetBytes(payload, path).Int()); status > 0 {
+			return status
+		}
+	}
+	for _, path := range []string{
+		"body.status", "body.status_code",
+		"error.status", "error.status_code",
+		"body.error.status", "body.error.status_code",
+		"response.error.status", "response.error.status_code",
+	} {
+		if status := int(gjson.GetBytes(payload, path).Int()); status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return 0
 }
 
 func buildCodexWebsocketErrorPayload(payload []byte, status int) []byte {
@@ -110,30 +126,44 @@ func isCodexWebsocketConnectionLimitError(payload []byte) bool {
 	return false
 }
 
+// parseCodexWebsocketErrorHeaders collects the error's HTTP headers from the
+// top level and the nested body/error/response fields. An outer header wins,
+// including an outer blank or unsupported value, which shadows nested ones.
 func parseCodexWebsocketErrorHeaders(payload []byte) http.Header {
-	headersNode := gjson.GetBytes(payload, "headers")
-	if !headersNode.Exists() || !headersNode.IsObject() {
+	if len(payload) == 0 {
 		return nil
 	}
 	mapped := make(http.Header)
-	headersNode.ForEach(func(key, value gjson.Result) bool {
-		name := strings.TrimSpace(key.String())
-		if name == "" {
+	seen := make(map[string]struct{})
+	for _, path := range []string{"headers", "body.headers", "error.headers", "body.error.headers", "response.error.headers"} {
+		headersNode := gjson.GetBytes(payload, path)
+		if !headersNode.Exists() || !headersNode.IsObject() {
+			continue
+		}
+		headersNode.ForEach(func(key, value gjson.Result) bool {
+			name := strings.TrimSpace(key.String())
+			if name == "" {
+				return true
+			}
+			canonical := http.CanonicalHeaderKey(name)
+			if _, exists := seen[canonical]; exists {
+				return true
+			}
+			seen[canonical] = struct{}{}
+			switch value.Type {
+			case gjson.String:
+				if v := strings.TrimSpace(value.String()); v != "" {
+					mapped.Set(name, v)
+				}
+			case gjson.Number, gjson.True, gjson.False:
+				if v := strings.TrimSpace(value.Raw); v != "" {
+					mapped.Set(name, v)
+				}
+			default:
+			}
 			return true
-		}
-		switch value.Type {
-		case gjson.String:
-			if v := strings.TrimSpace(value.String()); v != "" {
-				mapped.Set(name, v)
-			}
-		case gjson.Number, gjson.True, gjson.False:
-			if v := strings.TrimSpace(value.Raw); v != "" {
-				mapped.Set(name, v)
-			}
-		default:
-		}
-		return true
-	})
+		})
+	}
 	if len(mapped) == 0 {
 		return nil
 	}

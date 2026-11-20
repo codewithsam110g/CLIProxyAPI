@@ -94,6 +94,17 @@ func (s *Server) routeMuxConnection(conn net.Conn, httpListener *muxListener) {
 	}
 
 	reader := bufio.NewReader(conn)
+	// A trusted TCP forwarder (trusted-proxies) may name the real client in a
+	// PROXY protocol header. Plain connections only; TLS is terminated above.
+	routed, ok := s.acceptProxyHeader(conn, reader)
+	if !ok {
+		log.Warn("closing connection from trusted proxy: malformed PROXY header")
+		if errClose := conn.Close(); errClose != nil {
+			log.Errorf("failed to close connection after PROXY header failure: %v", errClose)
+		}
+		return
+	}
+	conn = routed
 	prefix, errPeek := reader.Peek(1)
 	if errPeek != nil {
 		if errClose := conn.Close(); errClose != nil {

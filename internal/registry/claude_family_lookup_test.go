@@ -37,3 +37,22 @@ func TestLookupStaticModelInfoClaudeVariantsUseCatalogEntry(t *testing.T) {
 		}
 	}
 }
+
+func TestClaude56CatalogEntries(t *testing.T) {
+	for _, id := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, variant := range []string{id, id + "[1m]", id + "-20261201"} {
+			info := LookupStaticModelInfoByChannel(variant, "claude")
+			if info == nil || info.ID != id {
+				t.Fatalf("LookupStaticModelInfoByChannel(%q) = %+v, want %q", variant, info, id)
+			}
+		}
+		info := LookupStaticModelInfo(id)
+		if info.ContextLength != 1000000 || info.MaxCompletionTokens != 128000 {
+			t.Errorf("%s: context %d, max output %d", id, info.ContextLength, info.MaxCompletionTokens)
+		}
+		// Thinking cannot be turned off on the 5.6 models.
+		if info.Thinking == nil || info.Thinking.ZeroAllowed || !info.Thinking.DynamicAllowed {
+			t.Errorf("%s: thinking %+v", id, info.Thinking)
+		}
+	}
+}

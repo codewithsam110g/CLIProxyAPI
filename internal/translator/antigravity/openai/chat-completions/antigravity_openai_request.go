@@ -108,31 +108,13 @@ func convertOpenAIRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	}
 
 	// Map OpenAI modalities -> Antigravity request.generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := gjson.GetBytes(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			out, _ = sjson.SetBytes(out, "request.generationConfig.responseModalities", responseMods)
-		}
-	}
+	out = common.ApplyOpenAIModalitiesToGemini(out, "request.generationConfig.responseModalities", gjson.GetBytes(rawJSON, "modalities"))
 
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into request.generationConfig.imageConfig.aspectRatio.
+	// OpenRouter/OpenAI-style image_config support (including Nano Banana 3 parameters)
 	if imgCfg := gjson.GetBytes(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "request.generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "request.generationConfig.imageConfig.imageSize", size.Str)
-		}
+		out = common.ApplyOpenAIImageConfigToGemini(out, "request.generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := gjson.GetBytes(rawJSON, "imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		out = common.ApplyOpenAIImageConfigToGemini(out, "request.generationConfig.imageConfig", imgCfgCamel, modelName)
 	}
 
 	// messages -> systemInstruction + contents
@@ -280,7 +262,9 @@ func convertOpenAIRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 						} else {
 							part, _ = sjson.SetBytes(part, "functionCall.args.params", []byte(functionArgs))
 						}
-						part, _ = sjson.SetBytes(part, "thoughtSignature", antigravityFunctionThoughtSignature)
+						if len(toolCalls) == 0 {
+							part, _ = sjson.SetBytes(part, "thoughtSignature", antigravityFunctionThoughtSignature)
+						}
 						partItems = append(partItems, part)
 						toolCalls = append(toolCalls, assistantToolCall{
 							rawID: rawID,

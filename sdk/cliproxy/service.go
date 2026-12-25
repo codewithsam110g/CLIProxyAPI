@@ -6,6 +6,7 @@ package cliproxy
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
@@ -105,8 +106,14 @@ type Service struct {
 	// pluginHost owns dynamic plugin lifecycle and runtime capability adapters.
 	pluginHost *pluginhost.Host
 
-	// shutdownOnce ensures shutdown is called only once.
+	// shutdownOnce ensures shutdown teardown runs only once.
 	shutdownOnce sync.Once
+
+	// shutdownRefreshWaiters counts concurrent Shutdown calls waiting for auto-refresh saves.
+	shutdownRefreshWaiters atomic.Int32
+
+	// shutdownCleanupStarted records whether one-time shutdown teardown has begun.
+	shutdownCleanupStarted atomic.Bool
 
 	// wsGateway manages websocket Gemini providers.
 	wsGateway *wsrelay.Manager

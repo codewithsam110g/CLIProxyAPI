@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -105,6 +106,9 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	if auth != nil && httpReq.URL != nil && strings.HasPrefix(httpReq.URL.Path, "/v1internal") {
+		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}

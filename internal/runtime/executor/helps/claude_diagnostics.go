@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -32,9 +34,10 @@ var (
 type claudeContextKey string
 
 const (
-	claudeSessionIDContextKey       claudeContextKey = "cpa_claude_session_id"
-	claudeContinuityContextKey      claudeContextKey = "cpa_claude_continuity_ctx"
-	claudeIncomingHeadersContextKey claudeContextKey = "cpa_claude_incoming_headers"
+	claudeSessionIDContextKey        claudeContextKey = "cpa_claude_session_id"
+	claudeDatePinSessionIDContextKey claudeContextKey = "cpa_claude_date_pin_session_id"
+	claudeContinuityContextKey       claudeContextKey = "cpa_claude_continuity_ctx"
+	claudeIncomingHeadersContextKey  claudeContextKey = "cpa_claude_incoming_headers"
 )
 
 // WithIncomingHeaders attaches incoming HTTP headers to ctx.
@@ -63,6 +66,8 @@ type ClaudeContinuityContext struct {
 	PreviousMessageID string
 	PreviousRequestID string
 	PromptID          string
+	PromptIndex       int
+	TurnIndex         int
 	// PinnedDate is the calendar date this session was first seen on. The
 	// cloaked currentDate reminder reuses it so the reminder text stays
 	// byte-stable within a session even when the local date flips mid-session.
@@ -84,6 +89,26 @@ func ClaudeSessionIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	if val, ok := ctx.Value(claudeSessionIDContextKey).(string); ok {
+		return val
+	}
+	return ""
+}
+
+// WithClaudeDatePinSessionID attaches a credential-independent conversation session ID
+// used to keep session date pins stable across credential switches.
+func WithClaudeDatePinSessionID(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeDatePinSessionIDContextKey, sessionID)
+}
+
+// ClaudeDatePinSessionIDFromContext retrieves the date-pin session ID from ctx, if present.
+func ClaudeDatePinSessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val, ok := ctx.Value(claudeDatePinSessionIDContextKey).(string); ok {
 		return val
 	}
 	return ""
@@ -112,6 +137,9 @@ type claudeDiagnosticsEntry struct {
 	previousMessageID string
 	previousRequestID string
 	promptID          string
+	promptIndex       int
+	turnIndex         int
+	hasPrompt         bool
 	pinnedDate        string
 	minimumSequence   uint64
 	committedSequence uint64
@@ -196,10 +224,20 @@ func ClaudeDeterministicPromptID(seed string) string {
 // If explicitPromptID is provided and valid, it is adopted. Otherwise if isNewPromptTurn
 // is true (or if no prompt ID exists), a fresh UUIDv4 is generated.
 func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string) {
+	key, sequence, previousMessageID, previousRequestID, promptID, _, _, _ = BeginClaudeContinuityWithCounters(credentialIdentity, sessionID, isNewPromptTurn, explicitPromptID)
+	return key, sequence, previousMessageID, previousRequestID, promptID
+}
+
+// BeginClaudeContinuityWithCounters starts one request generation, computes the
+// first-party cc_prompt_index (0-based per user prompt) and cc_turn_index
+// (1-based within each prompt), and reports whether this continuity generation
+// already has a prior committed response (even when diagnostics filtering
+// omitted previousMessageID and the upstream response lacked a Request-Id).
+func BeginClaudeContinuityWithCounters(credentialIdentity, sessionID string, isNewPromptTurn bool, explicitPromptID string) (key string, sequence uint64, previousMessageID, previousRequestID, promptID string, promptIndex, turnIndex int, hasPriorCommitted bool) {
 	credentialIdentity = strings.TrimSpace(credentialIdentity)
 	sessionID = strings.TrimSpace(sessionID)
 	if credentialIdentity == "" || sessionID == "" {
-		return "", 0, "", "", ""
+		return "", 0, "", "", "", 0, 1, false
 	}
 	digest := sha256.Sum256([]byte(credentialIdentity + "\x00" + sessionID))
 	key = hex.EncodeToString(digest[:])
@@ -223,17 +261,37 @@ func BeginClaudeContinuity(credentialIdentity, sessionID string, isNewPromptTurn
 
 	activePromptID := entry.promptID
 	explicitPromptID = strings.TrimSpace(explicitPromptID)
-	if explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID) {
-		activePromptID = strings.ToLower(explicitPromptID)
+	explicitValid := explicitPromptID != "" && IsValidClaudePromptID(explicitPromptID)
+	startedNewPrompt := false
+	if explicitValid {
+		normalizedExplicit := strings.ToLower(explicitPromptID)
+		startedNewPrompt = entry.hasPrompt && !strings.EqualFold(normalizedExplicit, entry.promptID)
+		activePromptID = normalizedExplicit
 	} else if isNewPromptTurn || activePromptID == "" {
+		startedNewPrompt = entry.hasPrompt
 		activePromptID = uuid.NewString()
 	}
 
+	if !entry.hasPrompt {
+		promptIndex = 0
+		turnIndex = 1
+	} else if startedNewPrompt {
+		promptIndex = entry.promptIndex + 1
+		turnIndex = 1
+	} else {
+		promptIndex = entry.promptIndex
+		turnIndex = entry.turnIndex + 1
+		if turnIndex < 2 {
+			turnIndex = 2
+		}
+	}
+
+	hasPriorCommitted = entry.committedSequence > 0 || entry.hasPrompt || entry.previousMessageID != "" || entry.previousRequestID != ""
 	claudeDiagnosticsState.nextAccess++
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
 	entry.expiresAt = now.Add(claudeDiagnosticsTTL)
 	claudeDiagnosticsState.entries[key] = entry
-	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID
+	return key, sequence, entry.previousMessageID, entry.previousRequestID, activePromptID, promptIndex, turnIndex, hasPriorCommitted
 }
 
 // PinClaudeSessionDate returns the calendar date pinned for a session,
@@ -293,6 +351,28 @@ func BeginClaudeDiagnostics(credentialIdentity, sessionID string) (key string, s
 // It commits the upstream message ID (msg_01...), request ID (req_01...), and prompt ID (cc_prompt_id).
 // A non-empty messageID is required so incomplete/truncated streams do not advance sequence.
 func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID string, promptIDs ...string) {
+	promptID := ""
+	if len(promptIDs) > 0 {
+		promptID = promptIDs[0]
+	}
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, 0, 0, false, true)
+}
+
+// CommitClaudeContinuityWithCounters advances continuity including prompt/turn
+// counters only after a response completes.
+func CommitClaudeContinuityWithCounters(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, true, true)
+}
+
+// CommitClaudeContinuityWithOptions advances continuity after a completed
+// response, allowing callers to skip updating diagnostics.previous_message_id
+// when user payload rules touched diagnostics while still advancing billing
+// request/prompt/turn continuity.
+func CommitClaudeContinuityWithOptions(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
+	commitClaudeContinuityInternal(key, sequence, messageID, requestID, promptID, promptIndex, turnIndex, commitCounters, commitMessageID)
+}
+
+func commitClaudeContinuityInternal(key string, sequence uint64, messageID, requestID, promptID string, promptIndex, turnIndex int, commitCounters, commitMessageID bool) {
 	key = strings.TrimSpace(key)
 	messageID = strings.TrimSpace(messageID)
 	requestID = strings.TrimSpace(requestID)
@@ -300,7 +380,6 @@ func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID st
 		return
 	}
 	now := time.Now()
-
 	claudeDiagnosticsState.Lock()
 	defer claudeDiagnosticsState.Unlock()
 	entry, ok := claudeDiagnosticsState.entries[key]
@@ -308,16 +387,27 @@ func CommitClaudeContinuity(key string, sequence uint64, messageID, requestID st
 		return
 	}
 	claudeDiagnosticsState.nextAccess++
-	entry.previousMessageID = messageID
+	if commitMessageID {
+		entry.previousMessageID = messageID
+	}
 	if requestID != "" && claudeRequestIDPattern.MatchString(requestID) {
 		entry.previousRequestID = requestID
 	} else {
 		entry.previousRequestID = ""
 	}
-	if len(promptIDs) > 0 {
-		if pID := strings.TrimSpace(promptIDs[0]); pID != "" && IsValidClaudePromptID(pID) {
-			entry.promptID = strings.ToLower(pID)
+	if pID := strings.TrimSpace(promptID); pID != "" && IsValidClaudePromptID(pID) {
+		entry.promptID = strings.ToLower(pID)
+	}
+	if commitCounters {
+		if promptIndex < 0 {
+			promptIndex = 0
 		}
+		if turnIndex < 1 {
+			turnIndex = 1
+		}
+		entry.promptIndex = promptIndex
+		entry.turnIndex = turnIndex
+		entry.hasPrompt = true
 	}
 	entry.committedSequence = sequence
 	entry.lastAccess = claudeDiagnosticsState.nextAccess
@@ -482,24 +572,47 @@ var (
 	claudePromptIDBillingPattern = regexp.MustCompile(`\s*cc_prompt_id=[^;]+;`)
 )
 
-func isClaudeProbeRequest(body []byte) bool {
-	maxTokens := gjson.GetBytes(body, "max_tokens")
+func resultHasNonEmptyArrayItems(r gjson.Result) bool {
+	if !r.Exists() || r.Type == gjson.Null {
+		return false
+	}
+	if !r.IsArray() {
+		return true
+	}
+	hasItem := false
+	r.ForEach(func(_, _ gjson.Result) bool {
+		hasItem = true
+		return false
+	})
+	return hasItem
+}
+
+func isClaudeProbeRequestFromFields(maxTokens, tools, messages gjson.Result) bool {
 	if !maxTokens.Exists() || maxTokens.Int() != 1 {
 		return false
 	}
-	tools := gjson.GetBytes(body, "tools")
-	if tools.Exists() && len(tools.Array()) > 0 {
+	if resultHasNonEmptyArrayItems(tools) {
 		return false
 	}
-	messages := gjson.GetBytes(body, "messages")
-	if !messages.Exists() || !messages.IsArray() || len(messages.Array()) == 0 {
+	if !messages.Exists() || !messages.IsArray() {
 		return true // headless preflight probe without messages
 	}
-	arr := messages.Array()
-	if len(arr) != 1 {
+	msgCount := 0
+	var firstMsg gjson.Result
+	messages.ForEach(func(_, msg gjson.Result) bool {
+		msgCount++
+		if msgCount == 1 {
+			firstMsg = msg
+			return true
+		}
+		return false
+	})
+	if msgCount == 0 {
+		return true // headless preflight probe without messages
+	}
+	if msgCount != 1 {
 		return false
 	}
-	firstMsg := arr[0]
 	if firstMsg.Get("role").String() != "user" {
 		return false
 	}
@@ -511,105 +624,156 @@ func isClaudeProbeRequest(body []byte) bool {
 	if content.IsArray() {
 		nonReminderCount := 0
 		matched := false
-		for _, part := range content.Array() {
+		content.ForEach(func(_, part gjson.Result) bool {
 			t := strings.TrimSpace(part.Get("text").String())
 			if strings.Contains(t, "<system-reminder>") {
-				continue
+				return true
 			}
 			nonReminderCount++
 			if t == "quota" || t == "test" || t == "." || t == "probe" || (t == "Hi" && part.Get("cache_control").Exists()) {
 				matched = true
 			}
-		}
+			return true
+		})
 		return nonReminderCount == 1 && matched
 	}
 	return false
 }
 
-func isClaudeTitleHelperInstruction(body []byte) bool {
-	matchesTitlePrompt := func(t string) bool {
-		return strings.Contains(t, "Return a short title") ||
-			strings.Contains(t, "naming a coding session") ||
-			strings.Contains(t, "Write the title in the predominant language") ||
-			strings.Contains(t, "<session>")
+func isClaudeProbeRequest(body []byte) bool {
+	maxTokens := util.GetGJSONBytesNoCopy(body, "max_tokens")
+	if !maxTokens.Exists() || maxTokens.Int() != 1 {
+		return false
 	}
-	system := gjson.GetBytes(body, "system")
+	return isClaudeProbeRequestFromFields(
+		maxTokens,
+		util.GetGJSONBytesNoCopy(body, "tools"),
+		util.GetGJSONBytesNoCopy(body, "messages"),
+	)
+}
+
+func matchesClaudeSystemTitleInstruction(t string) bool {
+	return strings.Contains(t, "naming a coding session") ||
+		strings.Contains(t, "Return a short title") ||
+		strings.Contains(t, "Write the title in the predominant language")
+}
+
+func matchesClaudeTitlePrompt(t string) bool {
+	return matchesClaudeSystemTitleInstruction(t) || strings.Contains(t, "<session>")
+}
+
+func isClaudeTitleHelperInstruction(body []byte) bool {
+	system := util.GetGJSONBytesNoCopy(body, "system")
 	if system.IsArray() {
-		for _, part := range system.Array() {
-			if matchesTitlePrompt(part.Get("text").String()) {
-				return true
+		matched := false
+		system.ForEach(func(_, part gjson.Result) bool {
+			if matchesClaudeTitlePrompt(part.Get("text").String()) {
+				matched = true
+				return false
 			}
+			return true
+		})
+		if matched {
+			return true
 		}
-	} else if matchesTitlePrompt(system.String()) {
+	} else if matchesClaudeTitlePrompt(system.String()) {
 		return true
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.IsArray() {
-		for _, msg := range messages.Array() {
+		matched := false
+		messages.ForEach(func(_, msg gjson.Result) bool {
 			content := msg.Get("content")
 			if content.IsArray() {
-				for _, part := range content.Array() {
-					if matchesTitlePrompt(part.Get("text").String()) {
-						return true
+				content.ForEach(func(_, part gjson.Result) bool {
+					if matchesClaudeTitlePrompt(part.Get("text").String()) {
+						matched = true
+						return false
 					}
-				}
-			} else if matchesTitlePrompt(content.String()) {
-				return true
+					return true
+				})
+			} else if matchesClaudeTitlePrompt(content.String()) {
+				matched = true
 			}
+			return !matched
+		})
+		if matched {
+			return true
 		}
 	}
 	return false
 }
 
 func isClaudeTitleHelperRequest(body []byte) bool {
-	// Without an output_config key the request is a helper only if one of the
-	// system title instructions below appears, so skip the walks when none can.
-	if !jsonMayContainASCII(body, "output_config", "naming a coding session", "Return a short title",
-		"Write the title in the predominant language") {
+	// Even with a title output_config schema, the helper check requires at least
+	// one of the four title prompt markers below, so skip all JSON walks when
+	// none can appear (including ordinary requests that carry output_config.effort).
+	// Start needles with non-base64 bytes (' ', '<') so SIMD byte scans fly
+	// over megabytes of base64 image blocks without false first-byte matches.
+	hasEscape := hasPrintableASCIIUnicodeEscape(body)
+	hasSystemTitleMarker := hasEscape ||
+		bytes.Contains(body, []byte(" coding session")) ||
+		bytes.Contains(body, []byte(" short title")) ||
+		bytes.Contains(body, []byte(" predominant language"))
+	hasSessionTag := hasEscape || bytes.Contains(body, []byte("<session>"))
+	if !hasSystemTitleMarker && !hasSessionTag {
 		return false
 	}
-	props := gjson.GetBytes(body, "output_config.format.schema.properties")
-	if props.Exists() {
-		if props.Get("title").Exists() && len(props.Map()) == 1 {
-			return isClaudeTitleHelperInstruction(body)
+	if hasEscape || bytes.Contains(body, []byte("output_config")) {
+		props := util.GetGJSONBytesNoCopy(body, "output_config.format.schema.properties")
+		if props.Exists() {
+			if props.Get("title").Exists() && len(props.Map()) == 1 {
+				return isClaudeTitleHelperInstruction(body)
+			}
+			return false
 		}
+	}
+	if !hasSystemTitleMarker {
 		return false
 	}
 
 	// When structured output schema is absent, it can only be an internal helper
 	// if a system-role block (either in system or in messages) contains the title instruction.
 	// Ordinary user messages ("role": "user") without a title schema are never internal helpers.
-	matchesSystemTitleInstruction := func(t string) bool {
-		return strings.Contains(t, "naming a coding session") ||
-			strings.Contains(t, "Return a short title") ||
-			strings.Contains(t, "Write the title in the predominant language")
-	}
-	system := gjson.GetBytes(body, "system")
+	system := util.GetGJSONBytesNoCopy(body, "system")
 	if system.IsArray() {
-		for _, part := range system.Array() {
-			if matchesSystemTitleInstruction(part.Get("text").String()) {
-				return true
+		matched := false
+		system.ForEach(func(_, part gjson.Result) bool {
+			if matchesClaudeSystemTitleInstruction(part.Get("text").String()) {
+				matched = true
+				return false
 			}
+			return true
+		})
+		if matched {
+			return true
 		}
-	} else if matchesSystemTitleInstruction(system.String()) {
+	} else if matchesClaudeSystemTitleInstruction(system.String()) {
 		return true
 	}
 
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.IsArray() {
-		for _, msg := range messages.Array() {
+		matched := false
+		messages.ForEach(func(_, msg gjson.Result) bool {
 			if msg.Get("role").String() == "system" {
 				content := msg.Get("content")
 				if content.IsArray() {
-					for _, part := range content.Array() {
-						if matchesSystemTitleInstruction(part.Get("text").String()) {
-							return true
+					content.ForEach(func(_, part gjson.Result) bool {
+						if matchesClaudeSystemTitleInstruction(part.Get("text").String()) {
+							matched = true
+							return false
 						}
-					}
-				} else if matchesSystemTitleInstruction(content.String()) {
-					return true
+						return true
+					})
+				} else if matchesClaudeSystemTitleInstruction(content.String()) {
+					matched = true
 				}
 			}
+			return !matched
+		})
+		if matched {
+			return true
 		}
 	}
 	return false
@@ -768,16 +932,17 @@ func InjectClaudeBillingTags(body []byte, prevReq, promptID string) []byte {
 	return body
 }
 
-// ExtractClaudeBillingTags extracts existing cc_prev_req and cc_prompt_id values
-// from a billing header in system text, if present.
-func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
-	system := gjson.GetBytes(body, "system")
-	var billingText string
-	if system.IsArray() && len(system.Array()) > 0 {
-		billingText = system.Array()[0].Get("text").String()
-	} else if system.Type == gjson.String {
-		billingText = system.String()
+// IsValidClaudeCacheControl reports whether cc is a valid ephemeral
+// cache_control JSON object.
+func IsValidClaudeCacheControl(cc gjson.Result) bool {
+	if !cc.Exists() || cc.Type == gjson.Null || !cc.IsObject() {
+		return false
 	}
+	typ := cc.Get("type")
+	return typ.Type == gjson.String && typ.String() == "ephemeral"
+}
+
+func extractClaudeBillingTagsFromText(billingText string) (prevReq, promptID string) {
 	if billingText == "" || !strings.HasPrefix(billingText, "x-anthropic-billing-header:") {
 		return "", ""
 	}
@@ -787,7 +952,7 @@ func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
 			val = val[:end]
 		}
 		if claudeRequestIDPattern.MatchString(val) {
-			prevReq = val
+			prevReq = strings.Clone(val)
 		}
 	}
 	if idx := strings.Index(billingText, "cc_prompt_id="); idx >= 0 {
@@ -796,8 +961,24 @@ func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
 			val = val[:end]
 		}
 		if IsValidClaudePromptID(val) {
-			promptID = strings.ToLower(val)
+			promptID = strings.Clone(strings.ToLower(val))
 		}
 	}
 	return prevReq, promptID
+}
+
+// ExtractClaudeBillingTags extracts existing cc_prev_req and cc_prompt_id values
+// from a billing header in system text, if present.
+func ExtractClaudeBillingTags(body []byte) (prevReq, promptID string) {
+	system := util.GetGJSONBytesNoCopy(body, "system")
+	var billingText string
+	if system.IsArray() {
+		system.ForEach(func(_, part gjson.Result) bool {
+			billingText = part.Get("text").String()
+			return false
+		})
+	} else if system.Type == gjson.String {
+		billingText = system.String()
+	}
+	return extractClaudeBillingTagsFromText(billingText)
 }

@@ -122,6 +122,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	}
 	m.authEpochs[auth.ID]++
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
+	resetAuthExecutionSeqWatermarks(auth)
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
 	} else if auth.CredentialVersion == 0 {
@@ -240,12 +241,17 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 	if auth == nil || auth.ID == "" {
 		return nil, nil
 	}
+	var onPersistDone func()
+	ctx, onPersistDone = detachAutoRefreshPersistDone(ctx)
 	releaseMutation, errMutation := m.lockAuthMutationContext(ctx, auth.ID)
 	if errMutation != nil {
 		return nil, errMutation
 	}
 	committedAuth, didCommit, persistCooldown, err := m.updateInternalLocked(ctx, base, auth, mode)
 	releaseMutation()
+	if mode == updateModeRefresh && onPersistDone != nil {
+		onPersistDone()
+	}
 	if err == nil && didCommit && committedAuth != nil {
 		m.finishAuthUpdate(ctx, committedAuth, persistCooldown)
 	}
@@ -376,6 +382,8 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		auth.CredentialVersion = existingVersion
 	}
 	cooldownStateChanged := false
+	now := time.Now()
+	preserveAuthRecoveryWatermarks(auth, existing)
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
 			auth.ModelStates = existing.ModelStates
@@ -388,15 +396,32 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 					auth.LastError = nil
 					auth.StatusMessage = ""
 					auth.Status = StatusActive
+					if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+						auth.availabilityRecoveredSeq = seq
+					}
 					cooldownStateChanged = true
 				}
 				resumed := clearUnauthorizedModelStates(auth, time.Now())
 				if len(resumed) > 0 {
 					cooldownStateChanged = true
+					if seq := m.currentExecutionSeq(); seq > 0 {
+						for _, model := range resumed {
+							if state := auth.ModelStates[model]; state != nil && seq > state.availabilityRecoveredSeq {
+								state.availabilityRecoveredSeq = seq
+							}
+						}
+					}
 				}
 			}
 		} else {
 			applyPreservedRejectedTokens(existing, auth, false)
+		}
+		// If a refresh cleared an expired auth-level cooldown via MergeRefreshedAuth,
+		// promote existing's cooldown watermark so pre-expiry late results stay fenced.
+		if mode == updateModeRefresh && !auth.Unavailable && (existing.Unavailable || !existing.NextRetryAfter.IsZero() || !existing.Quota.NextRecoverAt.IsZero()) {
+			existingSnap := existing.Clone()
+			promoteExpiredAuthCooldownWatermarks(existingSnap, now)
+			preserveAuthRecoveryWatermarks(auth, existingSnap)
 		}
 		// A refresh that confirms quota restoration (issue #6690) releases the
 		// credential-wide cooldown early; otherwise the active credential
@@ -404,24 +429,72 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, time.Now())
 		if devinQuotaRestored {
 			cooldownStateChanged = true
+			if restoreSeq := m.currentExecutionSeq(); restoreSeq > 0 {
+				if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+					if restoreSeq > auth.quotaResetSeq {
+						auth.quotaResetSeq = restoreSeq
+					}
+				} else {
+					for model, state := range auth.ModelStates {
+						if state == nil {
+							continue
+						}
+						if existingState := existing.ModelStates[model]; existingState != nil && existingState.Quota.Exceeded && !state.Quota.Exceeded && restoreSeq > state.quotaResetSeq {
+							state.quotaResetSeq = restoreSeq
+						}
+					}
+				}
+			}
 		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(time.Now()) {
 			auth.Unavailable = existing.Unavailable
 			auth.NextRetryAfter = existing.NextRetryAfter
-			// Preserve cooldown fields; keep the newest observation snapshot.
-			observation := mergeQuotaObservation(auth.Quota, existing.Quota)
-			auth.Quota = existing.Quota
-			auth.Quota.ObservedAt = observation.ObservedAt
-			auth.Quota.Signals = observation.Signals
+			// Preserve cooldown fields without overwriting passive observation snapshots.
+			applyCooldownFields(&auth.Quota, existing.Quota)
 			if auth.Status == StatusActive {
 				auth.Status = existing.Status
 			}
 		}
+	} else if (existing.Disabled || existing.Status == StatusDisabled) && !auth.Disabled && auth.Status != StatusDisabled {
+		clearClaudeAccountOnHoldMetadata(auth)
+		if isClaudeAccountOnHoldResultError(auth.LastError) {
+			auth.LastError = nil
+			if strings.EqualFold(strings.TrimSpace(auth.StatusMessage), claudeAccountOnHoldCode) {
+				auth.StatusMessage = ""
+			}
+		}
+		if reenableSeq := m.currentExecutionSeq(); reenableSeq > 0 {
+			if !auth.Unavailable && auth.Status != StatusError && reenableSeq > auth.availabilityRecoveredSeq {
+				auth.availabilityRecoveredSeq = reenableSeq
+			}
+			for model, state := range auth.ModelStates {
+				if state == nil || state.Status == StatusDisabled || state.Unavailable {
+					continue
+				}
+				if existingState := existing.ModelStates[model]; existingState != nil && existingState.Status == StatusDisabled && reenableSeq > state.availabilityRecoveredSeq {
+					state.availabilityRecoveredSeq = reenableSeq
+				}
+			}
+		}
 	}
-	now := time.Now()
+	if sameQuotaObservationAccount(existing, auth) {
+		observation := mergeQuotaObservation(existing.Quota.Clone(), auth.Quota)
+		if !observation.ObservedAt.IsZero() {
+			auth.Quota.ObservedAt = observation.ObservedAt
+			auth.Quota.Signals = observation.Signals
+		}
+	}
+	preserveAuthRecoveryWatermarks(auth, existing)
 	auth.UpdatedAt = now
 	cooldownStateChanged = normalizeModelStates(auth) || cooldownStateChanged
 	if m.cooldownDisabledForAuth(auth) || auth.Disabled || auth.Status == StatusDisabled {
-		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
+		if clearCooldownStateForAuth(auth, now) {
+			cooldownStateChanged = true
+			if m.cooldownDisabledForAuth(auth) && !auth.Disabled && auth.Status != StatusDisabled {
+				if seq := m.currentExecutionSeq(); seq > auth.availabilityRecoveredSeq {
+					auth.availabilityRecoveredSeq = seq
+				}
+			}
+		}
 	}
 	if existing.Metadata != nil {
 		if persistedHints, hasHints := existing.Metadata["antigravity_capability_hints"]; hasHints {

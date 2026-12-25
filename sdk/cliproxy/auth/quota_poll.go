@@ -600,6 +600,7 @@ func (m *Manager) applyPolledQuota(ctx context.Context, id string, polled map[st
 	snapshot := auth.Clone()
 	m.mu.Unlock()
 	releaseMutation()
+	emitQuotaSamples(m.ObservabilityRecorder(), snapshot, observedAt)
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}

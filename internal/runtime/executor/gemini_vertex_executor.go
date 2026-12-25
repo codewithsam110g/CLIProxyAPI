@@ -469,8 +469,9 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 		body = helps.DropGeminiTrailingThoughtOnlyContent(body, "contents")
 		body = helps.EnsureGeminiTrailingUserContent(body, "contents")
 	}
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, action)
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, action)
 	if opts.Alt != "" && action != "countTokens" {
 		url = url + fmt.Sprintf("?$alt=%s", opts.Alt)
 	}
@@ -742,8 +743,9 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 	action := getVertexAction(baseModel, true)
 	body = helps.DropGeminiTrailingThoughtOnlyContent(body, "contents")
 	body = helps.EnsureGeminiBoundaryUserContent(body, "contents")
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, action)
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, action)
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
 		if opts.Alt == "" {
@@ -1156,8 +1158,9 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(ctx context.Context
 	translatedReq = internalsignature.SanitizeGeminiRequestThoughtSignatures(translatedReq, "contents")
 	translatedReq = helps.EnsureGeminiLeadingUserContent(translatedReq, "contents")
 
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, "countTokens")
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, "countTokens")
 
 	translatedReq = helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts)(translatedReq)
 	httpReq, errNewReq := http.NewRequestWithContext(respCtx, http.MethodPost, url, bytes.NewReader(translatedReq))
@@ -1428,6 +1431,21 @@ func vertexAPIVersionSuffix(base string) bool {
 		}
 	}
 	return hasDigit
+}
+
+// vertexRequiresGlobalLocation reports whether model is only served on Vertex AI's
+// global endpoint (locations/global) and returns 404 on regional endpoints.
+func vertexRequiresGlobalLocation(model string) bool {
+	norm := strings.ToLower(strings.TrimSpace(model))
+	norm = strings.TrimPrefix(norm, "models/")
+	return norm == "gemini-nano-banana-3"
+}
+
+func effectiveVertexLocation(location, model string) string {
+	if vertexRequiresGlobalLocation(model) {
+		return "global"
+	}
+	return location
 }
 
 func vertexBaseURL(location string) string {

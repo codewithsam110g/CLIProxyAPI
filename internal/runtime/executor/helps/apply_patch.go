@@ -3,7 +3,11 @@ package helps
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"strings"
+	"unicode/utf8"
 
+	applypatch "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/apply-patch"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -12,6 +16,216 @@ import (
 
 // ApplyPatchUpstreamErrorMessage deliberately excludes upstream JSON and patch text.
 const ApplyPatchUpstreamErrorMessage = "Invalid apply_patch tool arguments received from upstream."
+
+const (
+	applyPatchBeginMarker = "*** Begin Patch"
+	applyPatchEndMarker   = "*** End Patch"
+)
+
+// OpenAICompatApplyPatch handles only the winning custom apply_patch declaration.
+// Never retain argument text or include arbitrary decoder errors in diagnostics.
+type OpenAICompatApplyPatch struct {
+	Diagnostic string
+}
+
+func (p *OpenAICompatApplyPatch) CanBeBarePrefix(raw string) bool {
+	// Only inspect the marker here. Recovery validates UTF-8 on the complete patch.
+	return canBeBareApplyPatchPrefix(raw)
+}
+
+func (p *OpenAICompatApplyPatch) RecoverBare(raw string) (string, bool) {
+	return recoverBareApplyPatch(raw)
+}
+
+func (p *OpenAICompatApplyPatch) Reject(err error, arguments string) {
+	reason := applyPatchReasonCode(err.Error())
+	if reason == "other" && strings.HasPrefix(err.Error(), "decode apply_patch ") {
+		reason = "invalid JSON arguments"
+	}
+	p.Diagnostic = fmt.Sprintf("%s reason=%q", ApplyPatchUpstreamErrorMessage, reason)
+	// An early EOF may leave no arguments attributable to a specific tool.
+	if arguments == "" && reason == "upstream apply_patch stream ended before protocol completion" {
+		return
+	}
+	shape := applyPatchShape(strings.TrimLeft(arguments, " \t\r\n"), len(arguments))
+	p.Diagnostic += fmt.Sprintf(" bytes=%d shape=%s", len(arguments), shape)
+}
+
+func applyPatchShape(prefix string, size int) string {
+	switch {
+	case size == 0:
+		return "empty"
+	case strings.HasPrefix(prefix, applyPatchBeginMarker):
+		return "raw_patch"
+	case strings.HasPrefix(prefix, "{"):
+		return "json_object"
+	default:
+		return "other"
+	}
+}
+
+func applyPatchReasonCode(reason string) string {
+	switch reason {
+	case "legacy_invalid_json_str",
+		"legacy freeform arguments are invalid for apply_patch",
+		"invalid bare apply_patch", "incomplete bare apply_patch",
+		"apply_patch arguments received after completion",
+		"apply_patch arguments must be a JSON object",
+		"apply_patch arguments must contain the input field",
+		"apply_patch input field must be a string",
+		"conflicting apply_patch call identity",
+		"upstream apply_patch stream ended before protocol completion":
+		return reason
+	default:
+		return "other"
+	}
+}
+
+func canBeBareApplyPatchPrefix(raw string) bool {
+	trimmed := strings.TrimLeft(raw, " \t\r\n")
+	if trimmed == "" {
+		return true
+	}
+	if len(trimmed) < len(applyPatchBeginMarker) {
+		return strings.HasPrefix(applyPatchBeginMarker, trimmed)
+	}
+	if !strings.HasPrefix(trimmed, applyPatchBeginMarker) {
+		return false
+	}
+	if len(trimmed) == len(applyPatchBeginMarker) {
+		return true
+	}
+	next := trimmed[len(applyPatchBeginMarker)]
+	return next == '\n' || next == '\r'
+}
+
+func recoverBareApplyPatch(raw string) (string, bool) {
+	if !utf8.ValidString(raw) {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(raw)
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) < 3 {
+		return "", false
+	}
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	if lines[0] != applyPatchBeginMarker || lines[len(lines)-1] != applyPatchEndMarker {
+		return "", false
+	}
+
+	sawEnvID := false
+	mode := ""
+	fileOps := 0
+	sectionHasBody := false
+	hasMove := false
+	inHunk := false
+	hunkHasLines := false
+	afterEOF := false
+
+	canCloseSection := func() bool {
+		if (mode == "add" || mode == "update") && !sectionHasBody {
+			return false
+		}
+		if mode == "update" && inHunk && !hunkHasLines {
+			return false
+		}
+		return true
+	}
+
+	for _, line := range lines[1 : len(lines)-1] {
+		if strings.HasPrefix(line, "***") {
+			switch {
+			case strings.HasPrefix(line, "*** Environment ID: "):
+				if mode != "" || sawEnvID || strings.TrimSpace(strings.TrimPrefix(line, "*** Environment ID: ")) == "" {
+					return "", false
+				}
+				sawEnvID = true
+			case strings.HasPrefix(line, "*** Add File: "):
+				if !canCloseSection() || strings.TrimSpace(strings.TrimPrefix(line, "*** Add File: ")) == "" {
+					return "", false
+				}
+				mode = "add"
+				sectionHasBody = false
+				hasMove = false
+				inHunk = false
+				hunkHasLines = false
+				afterEOF = false
+				fileOps++
+			case strings.HasPrefix(line, "*** Delete File: "):
+				if !canCloseSection() || strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File: ")) == "" {
+					return "", false
+				}
+				mode = "delete"
+				sectionHasBody = true
+				hasMove = false
+				inHunk = false
+				hunkHasLines = false
+				afterEOF = false
+				fileOps++
+			case strings.HasPrefix(line, "*** Update File: "):
+				if !canCloseSection() || strings.TrimSpace(strings.TrimPrefix(line, "*** Update File: ")) == "" {
+					return "", false
+				}
+				mode = "update"
+				sectionHasBody = false
+				hasMove = false
+				inHunk = false
+				hunkHasLines = false
+				afterEOF = false
+				fileOps++
+			case strings.HasPrefix(line, "*** Move to: "):
+				if mode != "update" || hasMove || sectionHasBody || inHunk || afterEOF || strings.TrimSpace(strings.TrimPrefix(line, "*** Move to: ")) == "" {
+					return "", false
+				}
+				hasMove = true
+			case line == "*** End of File":
+				if mode != "update" || !inHunk || !hunkHasLines || afterEOF {
+					return "", false
+				}
+				afterEOF = true
+			default:
+				return "", false
+			}
+			continue
+		}
+
+		switch mode {
+		case "add":
+			if !strings.HasPrefix(line, "+") {
+				return "", false
+			}
+			sectionHasBody = true
+		case "update":
+			if afterEOF {
+				return "", false
+			}
+			if line == "@@" || strings.HasPrefix(line, "@@ ") {
+				if inHunk && !hunkHasLines {
+					return "", false
+				}
+				inHunk = true
+				hunkHasLines = false
+				continue
+			}
+			if strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") || strings.HasPrefix(line, " ") {
+				inHunk = true
+				hunkHasLines = true
+				sectionHasBody = true
+				continue
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+
+	if fileOps == 0 || !canCloseSection() {
+		return "", false
+	}
+	return applypatch.WrapInput(trimmed), true
+}
 
 // TranslatedClaudeErrorPayload returns the raw JSON payload when a non-streaming
 // translation to Claude format produced a terminal error object instead of a message.

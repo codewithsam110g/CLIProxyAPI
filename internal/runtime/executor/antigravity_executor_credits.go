@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -247,7 +248,7 @@ func decideAntigravity429(body []byte) antigravity429Decision {
 			reason := strings.TrimSpace(detail.Get("reason").String())
 			decision.reason = reason
 			switch {
-			case strings.EqualFold(reason, "QUOTA_EXHAUSTED"), strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE"):
+			case strings.EqualFold(reason, "QUOTA_EXHAUSTED"), isAntigravityCreditsBalanceExhaustedReason(reason):
 				decision.kind = antigravity429DecisionFullQuotaExhausted
 				return decision
 			case strings.EqualFold(reason, "RATE_LIMIT_EXCEEDED"):
@@ -329,6 +330,19 @@ func clearAntigravityCreditsPermanentlyDisabled(auth *cliproxyauth.Auth) {
 	antigravityCreditsFailureByAuth.Delete(strings.TrimSpace(auth.ID))
 }
 
+func isAntigravityCreditsBalanceExhaustedReason(raw string) bool {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "INSUFFICIENT_G1_CREDITS_BALANCE",
+		"PREPAID_BALANCE_EXHAUSTED",
+		"PREPAID_BALANCE_EXCEEDED",
+		"INSUFFICIENT_CREDITS",
+		"CREDITS_EXHAUSTED":
+		return true
+	default:
+		return false
+	}
+}
+
 func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 	if len(body) == 0 {
 		return false
@@ -341,8 +355,7 @@ func antigravityHasExplicitCreditsBalanceExhaustedReason(body []byte) bool {
 		if detail.Get("@type").String() != "type.googleapis.com/google.rpc.ErrorInfo" {
 			continue
 		}
-		reason := strings.TrimSpace(detail.Get("reason").String())
-		if strings.EqualFold(reason, "INSUFFICIENT_G1_CREDITS_BALANCE") {
+		if isAntigravityCreditsBalanceExhaustedReason(detail.Get("reason").String()) {
 			return true
 		}
 	}
@@ -542,6 +555,9 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTask(ctx context
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
+	if auth != nil {
+		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
 	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "credits_query").Do(httpReq)

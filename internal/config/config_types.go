@@ -121,6 +121,14 @@ type ClaudeConfig struct {
 	// translation elsewhere, and per-credential search advertising in the Codex
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
+	// ServerSideFallback opts cloaked Claude requests into Anthropic server-side
+	// refusal fallback injection (claude-opus-5-5/5-6 -> claude-opus-4-8 and
+	// claude-fable-5-1 -> claude-opus-5) when the request body does not already
+	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
+	// explicitly configured by the caller or payload rules.
+	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
+	// UpstreamRequestCompression enables gzip request bodies for https://api.anthropic.com.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
 	// this many days, independently of continuity expiry and credential
 	// switches. A nil value (unset) defaults to 7 days; an explicit 0 keeps
@@ -152,16 +160,16 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 }
 
 // ClaudeHeaderDefaults configures the measured Claude Code software baseline.
-// Verified native requests preserve their entrypoint and software shape only when their
-// Claude Code, package, and runtime versions exactly match this baseline; unmeasured
-// versions use the configured values. Timeout remains a fallback. Stabilized profiles
-// also pin OS and Arch and never learn newer software versions automatically.
+// MinNativeVersion overrides the native client floor within the UserAgent's major/minor
+// line without changing the outbound baseline. Stabilized profiles pin software, OS,
+// and Arch to the configured values. Timeout remains a fallback.
 // NativeEntrypoints extends the built-in native Claude Code entrypoint allowlist.
 // AnthropicBetaStrip and AnthropicBetaAppend are exact-name operator overrides applied
 // to the final Anthropic-Beta set; InjectDiagnostics and ClientRequestID tune the
 // first-party Claude Code CLI request shape.
 type ClaudeHeaderDefaults struct {
 	UserAgent              string   `yaml:"user-agent" json:"user-agent"`
+	MinNativeVersion       string   `yaml:"min-native-version" json:"min-native-version,omitempty"`
 	PackageVersion         string   `yaml:"package-version" json:"package-version"`
 	RuntimeVersion         string   `yaml:"runtime-version" json:"runtime-version"`
 	OS                     string   `yaml:"os" json:"os"`
@@ -415,6 +423,23 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
+// NormalizeRoutingStrategy normalizes a configured routing strategy alias into
+// its canonical name and reports whether the value is supported.
+func NormalizeRoutingStrategy(strategy string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "", "round-robin", "roundrobin", "rr":
+		return "round-robin", true
+	case "weighted-round-robin", "weightedroundrobin", "wrr":
+		return "weighted-round-robin", true
+	case "session-balanced":
+		return "session-balanced", true
+	case "fill-first", "fillfirst", "ff":
+		return "fill-first", true
+	default:
+		return "", false
+	}
+}
+
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	// Strategy selects the credential selection strategy.
@@ -597,6 +622,10 @@ type CloakConfig struct {
 	// CacheUserID controls whether Claude user_id values are cached per API key.
 	// When false, a fresh random user_id is generated for every request.
 	CacheUserID *bool `yaml:"cache-user-id,omitempty" json:"cache-user-id,omitempty"`
+
+	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
+	// When unset on OAuth/CLI profiles, default cache markers upgrade to "1h".
+	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
 }
 
 // ClaudeKey represents the configuration for a Claude API key,

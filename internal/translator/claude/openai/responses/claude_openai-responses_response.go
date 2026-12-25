@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -72,6 +73,10 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	RefusalCode       string
+	RefusalMessage    string
+	FallbackModel     string
+	Fallbacks         translatorcommon.ClaudeFallbackChain
 	// usage aggregation
 	Usage claudeResponsesUsageTokens
 }
@@ -959,6 +964,9 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningIndex = -1
 			st.ReasoningItems = nil
 			st.StopReason = ""
+			st.RefusalCode, st.RefusalMessage = "", ""
+			st.FallbackModel = ""
+			st.Fallbacks.Reset()
 			st.ApplyPatchCalls = make(map[string]*translatorcommon.ApplyPatchCallState)
 			st.FuncItemAdded = make(map[int]bool)
 			st.FuncArgsSent = make(map[int]int)
@@ -985,8 +993,19 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			if requestModelName == "" {
 				requestModelName = modelName
 			}
-			if requestModelName != "" {
-				created, _ = sjson.SetBytes(created, "response.model", requestModelName)
+			upstreamModel := strings.TrimSpace(msg.Get("model").String())
+			if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, requestModelName, upstreamModel); ok {
+				st.FallbackModel = toModel
+				st.Fallbacks.RecordPreToken(fromModel, toModel, "", nil)
+				requestModelName = toModel
+			}
+			responseModelName := cmp.Or(st.FallbackModel, requestModelName)
+			if responseModelName != "" {
+				created, _ = sjson.SetBytes(created, "response.model", responseModelName)
+			}
+			if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+				created, _ = sjson.SetRawBytes(created, "response.fallback", latestFB)
+				created, _ = sjson.SetRawBytes(created, "response.fallbacks", st.Fallbacks.ArrayBytes())
 			}
 			out = append(out, emitEvent("response.created", created))
 			// response.in_progress
@@ -994,8 +1013,12 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			inprog, _ = sjson.SetBytes(inprog, "sequence_number", nextSeq())
 			inprog, _ = sjson.SetBytes(inprog, "response.id", st.ResponseID)
 			inprog, _ = sjson.SetBytes(inprog, "response.created_at", st.CreatedAt)
-			if requestModelName != "" {
-				inprog, _ = sjson.SetBytes(inprog, "response.model", requestModelName)
+			if responseModelName != "" {
+				inprog, _ = sjson.SetBytes(inprog, "response.model", responseModelName)
+			}
+			if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallback", latestFB)
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallbacks", st.Fallbacks.ArrayBytes())
 			}
 			out = append(out, emitEvent("response.in_progress", inprog))
 		}
@@ -1034,6 +1057,35 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			if !item.Emitted && item.Results != nil {
 				out = append(out, st.finalizeWebSearchWithStatus(item, "completed", nextSeq)...)
 			}
+		}
+
+		if typ == "fallback" {
+			toModel := strings.TrimSpace(cb.Get("to.model").String())
+			fromModel := strings.TrimSpace(cb.Get("from.model").String())
+			if toModel != "" {
+				st.FallbackModel = strings.Clone(toModel)
+			}
+			defaultFrom := fromModel
+			if defaultFrom == "" {
+				defaultFrom = st.RequestEcho.model
+			}
+			if defaultFrom == "" {
+				defaultFrom = modelName
+			}
+			boundaryIdx := st.NextOutputIndex
+			if fbBytes := st.Fallbacks.RecordBlock(cb, defaultFrom, st.FallbackModel, "output_index", &boundaryIdx); len(fbBytes) > 0 {
+				inprog := []byte(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","output":[]}}`)
+				inprog, _ = sjson.SetBytes(inprog, "sequence_number", nextSeq())
+				inprog, _ = sjson.SetBytes(inprog, "response.id", st.ResponseID)
+				inprog, _ = sjson.SetBytes(inprog, "response.created_at", st.CreatedAt)
+				if st.FallbackModel != "" {
+					inprog, _ = sjson.SetBytes(inprog, "response.model", st.FallbackModel)
+				}
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallback", fbBytes)
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallbacks", st.Fallbacks.ArrayBytes())
+				out = append(out, emitEvent("response.in_progress", inprog))
+			}
+			return noSSEOutput(out)
 		}
 
 		if typ == "text" {
@@ -1236,9 +1288,33 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		}
 		return noSSEOutput(out)
 	case "message_delta":
-		st.Usage.Merge(root.Get("usage"))
+		usage := root.Get("usage")
+		st.Usage.Merge(usage)
 		if stopReason := root.Get("delta.stop_reason"); stopReason.Exists() {
 			st.StopReason = stopReason.String()
+			st.RefusalCode, st.RefusalMessage = "", ""
+			if strings.EqualFold(strings.TrimSpace(st.StopReason), "refusal") {
+				details := root.Get("delta.stop_details")
+				st.RefusalCode = strings.Clone(strings.TrimSpace(details.Get("category").Str))
+				st.RefusalMessage = strings.Clone(strings.TrimSpace(details.Get("explanation").Str))
+			}
+		}
+		defaultFrom := st.RequestEcho.model
+		if defaultFrom == "" {
+			defaultFrom = modelName
+		}
+		if iterModel, newHops := st.Fallbacks.RecordIterations(usage.Get("iterations"), defaultFrom, "", nil); iterModel != "" {
+			st.FallbackModel = iterModel
+			if len(newHops) > 0 {
+				inprog := []byte(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","output":[]}}`)
+				inprog, _ = sjson.SetBytes(inprog, "sequence_number", nextSeq())
+				inprog, _ = sjson.SetBytes(inprog, "response.id", st.ResponseID)
+				inprog, _ = sjson.SetBytes(inprog, "response.created_at", st.CreatedAt)
+				inprog, _ = sjson.SetBytes(inprog, "response.model", st.FallbackModel)
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallback", st.Fallbacks.Latest())
+				inprog, _ = sjson.SetRawBytes(inprog, "response.fallbacks", st.Fallbacks.ArrayBytes())
+				return [][]byte{emitEvent("response.in_progress", inprog)}
+			}
 		}
 		return [][]byte{}
 	case "message_stop":
@@ -1271,6 +1347,10 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		if len(incompleteDetails) > 0 {
 			completed, _ = sjson.SetRawBytes(completed, "response.incomplete_details", incompleteDetails)
 		}
+		if st.RefusalCode != "" || st.RefusalMessage != "" {
+			completed, _ = sjson.SetBytes(completed, "response.error.code", cmp.Or(st.RefusalCode, "refusal"))
+			completed, _ = sjson.SetBytes(completed, "response.error.message", cmp.Or(st.RefusalMessage, "Claude refused the request."))
+		}
 		if claudeStopReasonContextWindowExceeded(st.StopReason) {
 			completed, _ = sjson.SetRawBytes(completed, "response.error", claudeResponsesContextWindowError())
 		}
@@ -1280,6 +1360,13 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		// Inject original request fields into response as per docs/response.completed.json
 
 		completed = st.RequestEcho.apply(completed, "response.")
+		if st.FallbackModel != "" {
+			completed, _ = sjson.SetBytes(completed, "response.model", st.FallbackModel)
+		}
+		if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+			completed, _ = sjson.SetRawBytes(completed, "response.fallback", latestFB)
+			completed, _ = sjson.SetRawBytes(completed, "response.fallbacks", st.Fallbacks.ArrayBytes())
+		}
 
 		// Build response.output from aggregated state
 		outputsWrapper := []byte(`{"arr":[]}`)
@@ -1406,7 +1493,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 }
 
 // ConvertClaudeResponseToOpenAIResponsesNonStream aggregates Claude SSE into a single OpenAI Responses JSON.
-func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
+func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	rawJSON, nativeModel := translatorcommon.ClaudeMessagesJSONToSSE(rawJSON)
 	// Aggregate Claude SSE lines into a single OpenAI Responses JSON (non-stream)
 	// We follow the same aggregation logic as the streaming variant but produce
@@ -1443,10 +1530,12 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 
 	// Aggregation state
 	var (
-		responseID  string
-		createdAt   int64
-		stopReason  string
-		usageTokens claudeResponsesUsageTokens
+		responseID    string
+		createdAt     int64
+		stopReason    string
+		usageTokens   claudeResponsesUsageTokens
+		fallbackModel string
+		fallbacks     translatorcommon.ClaudeFallbackChain
 	)
 
 	type nonStreamOutputItem struct {
@@ -1501,6 +1590,14 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				responseID = msg.Get("id").String()
 				createdAt = time.Now().Unix()
 				usageTokens.Merge(msg.Get("usage"))
+				defaultReqModel := st.RequestEcho.model
+				if defaultReqModel == "" {
+					defaultReqModel = modelName
+				}
+				if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, defaultReqModel, msg.Get("model").String()); ok {
+					fallbackModel = toModel
+					fallbacks.RecordPreToken(fromModel, toModel, "", nil)
+				}
 			}
 
 		case "content_block_start":
@@ -1514,6 +1611,21 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				activeMessageItem = nil
 			}
 			switch typ {
+			case "fallback":
+				toModel := strings.TrimSpace(cb.Get("to.model").String())
+				fromModel := strings.TrimSpace(cb.Get("from.model").String())
+				if toModel != "" {
+					fallbackModel = strings.Clone(toModel)
+				}
+				defaultFrom := fromModel
+				if defaultFrom == "" {
+					defaultFrom = st.RequestEcho.model
+				}
+				if defaultFrom == "" {
+					defaultFrom = modelName
+				}
+				boundaryIdx := nextOutputIndex
+				fallbacks.RecordBlock(cb, defaultFrom, fallbackModel, "output_index", &boundaryIdx)
 			case "text":
 				item := activeMessageItem
 				if item == nil {
@@ -1662,9 +1774,17 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 			// Output items are finalized after all deltas have been aggregated.
 
 		case "message_delta":
-			usageTokens.Merge(root.Get("usage"))
+			usage := root.Get("usage")
+			usageTokens.Merge(usage)
 			if value := root.Get("delta.stop_reason"); value.Exists() {
 				stopReason = value.String()
+			}
+			defaultFrom := st.RequestEcho.model
+			if defaultFrom == "" {
+				defaultFrom = modelName
+			}
+			if iterModel, _ := fallbacks.RecordIterations(usage.Get("iterations"), defaultFrom, "", nil); iterModel != "" {
+				fallbackModel = iterModel
 			}
 		}
 	}
@@ -1691,6 +1811,13 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 	// behavior, including the existing SSE path.
 	if nativeModel != "" {
 		out, _ = sjson.SetBytes(out, "model", nativeModel)
+	}
+	if fallbackModel != "" {
+		out, _ = sjson.SetBytes(out, "model", fallbackModel)
+	}
+	if latestFB := fallbacks.Latest(); len(latestFB) > 0 {
+		out, _ = sjson.SetRawBytes(out, "fallback", latestFB)
+		out, _ = sjson.SetRawBytes(out, "fallbacks", fallbacks.ArrayBytes())
 	}
 
 	// Build output array in the order of the original content blocks.

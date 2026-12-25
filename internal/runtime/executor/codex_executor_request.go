@@ -109,7 +109,9 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 		headers = headerSets[0]
 	}
 	var cache helps.CodexCache
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
+	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	if isClaude {
 		modelName := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
 		if modelName == "" {
 			modelName = thinking.ParseSuffix(req.Model).ModelName
@@ -121,26 +123,26 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 		if ok {
 			cache = cached
 		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
-		promptCacheKey := gjson.GetBytes(req.Payload, "prompt_cache_key")
-		if promptCacheKey.Exists() {
-			cache.ID = promptCacheKey.String()
+	}
+	if cache.ID == "" && (isChat || isClaude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse)) {
+		key := gjson.GetBytes(req.Payload, "prompt_cache_key").String()
+		if isChat || isClaude {
+			key = strings.TrimSpace(key)
 		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAI) {
-		if promptCacheKey := gjson.GetBytes(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
-			cache.ID = strings.TrimSpace(promptCacheKey.String())
-		}
-		if cache.ID == "" {
-			cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
-		}
-		if cache.ID == "" {
-			if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
-				cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String()
-			}
+		if key != "" {
+			cache.ID = key
 		}
 	}
 	if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
+	}
+	if cache.ID == "" && (isChat || isClaude) {
+		cache.ID = helps.CodexHeaderSessionUUID(ctx, req.Metadata)
+	}
+	if cache.ID == "" && isChat {
+		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
+			cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String()
+		}
 	}
 
 	if cache.ID != "" {
@@ -156,6 +158,16 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 		httpReq.Header.Set("Session-Id", cache.ID)
 	}
 	return httpReq, rawJSON, nil
+}
+
+// shouldNormalizeCodexInputAudioToDataURL reports whether the target Codex
+// upstream is the ChatGPT Codex backend, which expects input_audio content
+// parts to use a sibling audio_url data URL instead of a nested input_audio object.
+func shouldNormalizeCodexInputAudioToDataURL(_ context.Context, auth *cliproxyauth.Auth, baseURL string, _ http.Header) bool {
+	if !codexAuthUsesAPIKey(auth) && !codexUseSIWC(auth) {
+		return true
+	}
+	return helps.IsChatGPTCodexBackendBaseURL(baseURL)
 }
 
 func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, clientHeaders ...http.Header) {

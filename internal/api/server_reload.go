@@ -209,6 +209,28 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		s.mgmt.SetAuthManager(s.handlers.AuthManager)
 		s.mgmt.SetPluginHost(s.pluginHost)
 	}
+	if !s.obsInjected && (oldCfg == nil || !reflect.DeepEqual(oldCfg.Observability, cfg.Observability)) {
+		s.obsReloadMu.Lock()
+		oldState := s.obsState.Load()
+		oldOwned := s.obsOwned
+		newState, newOwned := buildServerObservabilityState(cfg)
+		s.obsState.Store(newState)
+		s.obsOwned = newOwned
+		s.obsReloadMu.Unlock()
+		if s.handlers != nil && s.handlers.AuthManager != nil {
+			s.handlers.AuthManager.SetObservabilityRecorder(newState.recorder)
+		}
+		if s.mgmt != nil {
+			s.mgmt.SetObservability(newState.recorder, newState.query)
+		}
+		if oldOwned && oldState != nil && oldState.recorder != nil {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if errClose := oldState.recorder.Close(drainCtx); errClose != nil {
+				log.WithError(errClose).Debug("observability: drain on reload returned error")
+			}
+			drainCancel()
+		}
+	}
 	s.refreshPluginManagementRoutes()
 
 	// Count client sources from configuration and auth store.

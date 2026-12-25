@@ -91,31 +91,13 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 	out = applyOpenAIResponseFormatToGemini(out, rawJSON)
 
 	// Map OpenAI modalities -> Gemini generationConfig.responseModalities
-	// e.g. "modalities": ["image", "text"] -> ["IMAGE", "TEXT"]
-	if mods := gjson.GetBytes(rawJSON, "modalities"); mods.Exists() && mods.IsArray() {
-		var responseMods []string
-		for _, m := range mods.Array() {
-			switch strings.ToLower(m.String()) {
-			case "text":
-				responseMods = append(responseMods, "TEXT")
-			case "image":
-				responseMods = append(responseMods, "IMAGE")
-			}
-		}
-		if len(responseMods) > 0 {
-			out, _ = sjson.SetBytes(out, "generationConfig.responseModalities", responseMods)
-		}
-	}
+	out = common.ApplyOpenAIModalitiesToGemini(out, "generationConfig.responseModalities", gjson.GetBytes(rawJSON, "modalities"))
 
-	// OpenRouter-style image_config support
-	// If the input uses top-level image_config.aspect_ratio, map it into generationConfig.imageConfig.aspectRatio.
+	// OpenRouter/OpenAI-style image_config support (including Nano Banana 3 parameters)
 	if imgCfg := gjson.GetBytes(rawJSON, "image_config"); imgCfg.Exists() && imgCfg.IsObject() {
-		if ar := imgCfg.Get("aspect_ratio"); ar.Exists() && ar.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "generationConfig.imageConfig.aspectRatio", ar.Str)
-		}
-		if size := imgCfg.Get("image_size"); size.Exists() && size.Type == gjson.String {
-			out, _ = sjson.SetBytes(out, "generationConfig.imageConfig.imageSize", size.Str)
-		}
+		out = common.ApplyOpenAIImageConfigToGemini(out, "generationConfig.imageConfig", imgCfg, modelName)
+	} else if imgCfgCamel := gjson.GetBytes(rawJSON, "imageConfig"); imgCfgCamel.Exists() && imgCfgCamel.IsObject() {
+		out = common.ApplyOpenAIImageConfigToGemini(out, "generationConfig.imageConfig", imgCfgCamel, modelName)
 	}
 
 	// messages -> systemInstruction + contents
@@ -247,7 +229,9 @@ func convertOpenAIRequestToGemini(modelName string, inputRawJSON []byte, _ bool)
 						part := []byte(`{"functionCall":{"name":""}}`)
 						part, _ = sjson.SetBytes(part, "functionCall.name", functionName)
 						part, _ = sjson.SetRawBytes(part, "functionCall.args", []byte(tc.Get("function.arguments").String()))
-						part, _ = sjson.SetBytes(part, "thoughtSignature", openAIToolCallGeminiThoughtSignature(tc))
+						if thoughtSignature := openAIToolCallGeminiThoughtSignature(tc, len(toolCalls) == 0); thoughtSignature != "" {
+							part, _ = sjson.SetBytes(part, "thoughtSignature", thoughtSignature)
+						}
 						partItems = append(partItems, part)
 						toolCalls = append(toolCalls, assistantToolCall{
 							id:   functionID,
@@ -573,7 +557,7 @@ func geminiContentNode(role string, parts [][]byte) []byte {
 	return content
 }
 
-func openAIToolCallGeminiThoughtSignature(toolCall gjson.Result) string {
+func openAIToolCallGeminiThoughtSignature(toolCall gjson.Result, isFirstFunctionCall bool) string {
 	for _, path := range []string{
 		"extra_content.google.thought_signature",
 		"function.extra_content.google.thought_signature",
@@ -581,10 +565,21 @@ func openAIToolCallGeminiThoughtSignature(toolCall gjson.Result) string {
 		"thought_signature",
 	} {
 		if signatureResult := toolCall.Get(path); signatureResult.Exists() {
-			return sigcompat.GeminiReplaySignatureOrBypass(signatureResult.String(), sigcompat.SignatureBlockKindGeminiFunctionCall)
+			rawSignature := signatureResult.String()
+			if isFirstFunctionCall {
+				return sigcompat.GeminiReplaySignatureOrBypass(rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			}
+			decision := sigcompat.DecideSignatureCompatibility(sigcompat.SignatureProviderGemini, rawSignature, sigcompat.SignatureBlockKindGeminiFunctionCall)
+			if decision.Action == sigcompat.SignatureActionPreserve && !sigcompat.IsGeminiThoughtSignatureBypass(sigcompat.SignaturePayloadWithoutProviderPrefix(rawSignature)) {
+				return decision.NormalizedSignature
+			}
+			return ""
 		}
 	}
-	return geminiFunctionThoughtSignature
+	if isFirstFunctionCall {
+		return geminiFunctionThoughtSignature
+	}
+	return ""
 }
 
 func openAIInputAudioMimeType(audioFormat string) string {

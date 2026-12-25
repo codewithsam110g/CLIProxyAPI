@@ -1501,6 +1501,8 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		{name: "streaming message too big", provider: "codex", stream: true, err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "non-streaming plain bad request", err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming plain bad request", stream: true, err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
+		{name: "non-streaming method not allowed", provider: "xai", err: &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "status 405"}, wantStatus: http.StatusMethodNotAllowed},
+		{name: "streaming method not allowed", stream: true, err: &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "Method Not Allowed"}, wantStatus: http.StatusMethodNotAllowed},
 		{name: "non-streaming conflict", err: conflictErr, wantStatus: http.StatusConflict},
 		{name: "streaming conflict", stream: true, err: conflictErr, wantStatus: http.StatusConflict},
 		{name: "streaming conflict after payload", stream: true, streamAfterPayload: true, err: conflictErr, wantStatus: http.StatusConflict},
@@ -2484,5 +2486,32 @@ func TestManager_MarkResult_RequestFaultBodyDoesNotCooldownModelOrAuth(t *testin
 	}
 	if state := updatedFail.ModelStates[model]; state == nil || !state.Unavailable || state.NextRetryAfter.IsZero() {
 		t.Fatalf("expected real 401 authentication error to set model cooldown state, got %#v", state)
+	}
+}
+
+func TestMethodNotAllowedResultCooldown(t *testing.T) {
+	prev := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(prev) })
+
+	for _, code := range []string{"", ErrorCodeRequestScoped} {
+		m := NewManager(nil, nil, nil)
+		auth := &Auth{ID: "video-auth", Provider: "xai", Status: StatusActive}
+		if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+			t.Fatalf("register auth: %v", errRegister)
+		}
+		m.MarkResult(context.Background(), Result{
+			AuthID:   auth.ID,
+			Provider: auth.Provider,
+			Model:    "grok-imagine-video",
+			Error:    &Error{HTTPStatus: http.StatusMethodNotAllowed, Message: "status 405", Code: code},
+		})
+		updated, ok := m.GetByID(auth.ID)
+		if !ok || updated == nil {
+			t.Fatalf("expected auth %s to exist", auth.ID)
+		}
+		if updated.Unavailable || !updated.NextRetryAfter.IsZero() || updated.ModelStates["grok-imagine-video"] != nil {
+			t.Fatalf("405 with code %q changed availability: unavailable=%v nextRetry=%v modelStates=%#v", code, updated.Unavailable, updated.NextRetryAfter, updated.ModelStates)
+		}
 	}
 }

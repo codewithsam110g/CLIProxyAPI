@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
@@ -61,8 +62,9 @@ func (s *Server) setupRoutes() {
 	s.codexLiveHandler = codexlive.NewHandler(s.handlers.AuthManager, s.cfg)
 
 	// OpenAI compatible API routes
+	obsMiddleware := middleware.ObservabilityMiddleware(s.observabilityState)
 	v1 := s.engine.Group("/v1")
-	v1.Use(AuthMiddleware(s.accessManager))
+	v1.Use(AuthMiddleware(s.accessManager), obsMiddleware)
 	{
 		v1.GET("/models", s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers))
 		v1.GET("/models/*model", func(c *gin.Context) {
@@ -117,7 +119,7 @@ func (s *Server) setupRoutes() {
 
 	// Codex CLI direct route aliases (chatgpt_base_url compatible)
 	codexDirect := s.engine.Group("/backend-api/codex")
-	codexDirect.Use(AuthMiddleware(s.accessManager))
+	codexDirect.Use(AuthMiddleware(s.accessManager), obsMiddleware)
 	{
 		codexDirect.GET("/responses", openaiResponsesHandlers.ResponsesWebsocket)
 		codexDirect.POST("/responses", openaiResponsesHandlers.Responses)
@@ -127,7 +129,7 @@ func (s *Server) setupRoutes() {
 
 	// Gemini compatible API routes
 	v1beta := s.engine.Group("/v1beta")
-	v1beta.Use(AuthMiddleware(s.accessManager))
+	v1beta.Use(AuthMiddleware(s.accessManager), obsMiddleware)
 	{
 		v1beta.GET("/models", s.geminiModelsHandler(geminiHandlers))
 		v1beta.POST("/interactions", geminiHandlers.Interactions)
@@ -269,6 +271,9 @@ func (s *Server) codexAlphaSearchSelectionModel(ctx context.Context, c *gin.Cont
 	if requestPath != "" {
 		metadata[coreexecutor.RequestPathMetadataKey] = requestPath
 	}
+	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
+		metadata[coreexecutor.CallerScopeMetadataKey] = callerScope
+	}
 	resp, handled := host.RouteModel(ctx, pluginapi.ModelRouteRequest{
 		SourceFormat:   codexAlphaSearchSourceFormat,
 		RequestedModel: model,
@@ -378,15 +383,21 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
 	if sessionID := strings.TrimSpace(routing.ID); sessionID != "" {
 		selectionHeaders.Set("X-Session-ID", sessionID)
 	}
+	var selectionMetadata map[string]any
+	if callerScope := handlers.RequestCallerScope(c); callerScope != "" {
+		selectionMetadata = map[string]any{
+			coreexecutor.CallerScopeMetadataKey: callerScope,
+		}
+	}
 	ctx := context.WithValue(c.Request.Context(), "gin", c)
-	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, nil)
+	ctx = handlers.EnrichContextWithSessionHierarchy(ctx, selectionHeaders, body, selectionMetadata)
 	selectionModel, errRoute := s.codexAlphaSearchSelectionModel(ctx, c, body, strings.TrimSpace(routing.Model))
 	if errRoute != nil {
 		log.WithError(errRoute).Warn("codex alpha search: model router returned an unsupported target")
 		c.JSON(clienterror.HTTPStatusFromErrorOr(errRoute, http.StatusServiceUnavailable), gin.H{"error": errRoute.Error()})
 		return
 	}
-	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body}
+	selectionOpts := coreexecutor.Options{Headers: selectionHeaders, OriginalRequest: body, Metadata: selectionMetadata}
 	var selection *auth.HomeDispatchSelection
 	var selected *auth.Auth
 	if s.handlers.AuthManager.HomeEnabled() {
@@ -839,7 +850,138 @@ func formatHomeCodexModel(entry homeModelEntry) map[string]any {
 	if entry.thinking != nil {
 		model["thinking"] = entry.thinking
 	}
+	if modalities, ok := resolveHomeCodexInputModalities(entry); ok {
+		model["supportedInputModalities"] = modalities
+	}
 	return model
+}
+
+func resolveHomeCodexInputModalities(entry homeModelEntry) ([]string, bool) {
+	if len(entry.inputRoutes) > 0 {
+		var resolved []string
+		hasResolved := false
+		hasUndeclaredRoute := false
+		hasKnownChannel := false
+		entryID := strings.TrimSpace(entry.id)
+		for _, route := range entry.inputRoutes {
+			var mods []string
+			hasMods := false
+			channel := normalizeHomeProviderChannel(route.provider)
+			if channel != "" {
+				hasKnownChannel = true
+			}
+			routeMeta := strings.TrimSpace(route.metadataModelID)
+			if route.hasInputModalities {
+				mods = route.supportedInputModalities
+				hasMods = true
+			} else if channel != "" {
+				lookupID := routeMeta
+				if lookupID == "" {
+					lookupID = entryID
+				}
+				if staticInfo := registry.LookupStaticModelInfoByChannel(lookupID, channel); staticInfo != nil && len(staticInfo.SupportedInputModalities) > 0 {
+					mods = staticInfo.SupportedInputModalities
+					hasMods = true
+				}
+			}
+			if !hasMods {
+				hasUndeclaredRoute = true
+				continue
+			}
+			if !hasResolved {
+				resolved = append([]string(nil), mods...)
+				hasResolved = true
+			} else {
+				resolved = intersectHomeInputModalities(resolved, mods)
+			}
+		}
+		if !hasResolved {
+			if hasKnownChannel {
+				return []string{"text", "image"}, true
+			}
+			return nil, false
+		}
+		if hasUndeclaredRoute {
+			resolved = intersectHomeInputModalities(resolved, []string{"text", "image"})
+		}
+		return resolved, true
+	}
+	if len(entry.supportedInputModalities) > 0 {
+		return append([]string(nil), entry.supportedInputModalities...), true
+	}
+	return nil, false
+}
+
+func normalizeHomeProviderChannel(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "codex", "codex-free", "codex-plus", "codex-pro", "codex-team":
+		return "codex"
+	case "claude", "anthropic":
+		return "claude"
+	case "gemini":
+		return "gemini"
+	case "vertex":
+		return "vertex"
+	case "aistudio":
+		return "aistudio"
+	case "antigravity":
+		return "antigravity"
+	case "gemini-cli":
+		return "gemini-cli"
+	case "kimi":
+		return "kimi"
+	case "xai":
+		return "xai"
+	case "meta":
+		return "meta"
+	case "devin":
+		return "devin"
+	default:
+		return strings.ToLower(strings.TrimSpace(provider))
+	}
+}
+
+func intersectHomeInputModalities(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return []string{}
+	}
+	bSet := make(map[string]struct{}, len(b))
+	for _, item := range b {
+		bSet[strings.ToLower(strings.TrimSpace(item))] = struct{}{}
+	}
+	out := make([]string, 0, len(a))
+	seen := make(map[string]struct{}, len(a))
+	for _, item := range a {
+		key := strings.ToLower(strings.TrimSpace(item))
+		if _, inB := bSet[key]; inB {
+			if _, inSeen := seen[key]; !inSeen {
+				seen[key] = struct{}{}
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func homeModelInputModalities(model map[string]any) ([]string, bool) {
+	raw, exists := model["supportedInputModalities"]
+	if !exists || raw == nil {
+		return nil, false
+	}
+	switch typed := raw.(type) {
+	case []string:
+		return append([]string(nil), typed...), true
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func formatHomeCodexModelWithSettings(entry homeModelEntry, cfg *config.Config) map[string]any {
@@ -891,17 +1033,26 @@ func (s *Server) geminiGetHandler(geminiHandler *gemini.GeminiAPIHandler) gin.Ha
 	}
 }
 
+type homeModelInputRoute struct {
+	provider                 string
+	metadataModelID          string
+	supportedInputModalities []string
+	hasInputModalities       bool
+}
+
 type homeModelEntry struct {
-	id                     string
-	created                int64
-	ownedBy                string
-	displayName            string
-	contextLength          int
-	maxContextLength       int
-	maxCompletionTokens    int
-	thinking               *registry.ThinkingSupport
-	providers              []string
-	nativeCapabilityRoutes []registry.NativeCapabilityRoute
+	id                       string
+	created                  int64
+	ownedBy                  string
+	displayName              string
+	contextLength            int
+	maxContextLength         int
+	maxCompletionTokens      int
+	thinking                 *registry.ThinkingSupport
+	providers                []string
+	nativeCapabilityRoutes   []registry.NativeCapabilityRoute
+	inputRoutes              []homeModelInputRoute
+	supportedInputModalities []string
 }
 
 func (s *Server) handleHomeModels(c *gin.Context) {
@@ -1200,9 +1351,19 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 				Provider:           provider,
 				NativeCapabilities: nativeCapabilities,
 			}
+			modalities, hasModalities := homeModelInputModalities(model)
+			metaModelID, _ := model["name"].(string)
+			metaModelID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(metaModelID), "models/"))
+			inputRoute := homeModelInputRoute{
+				provider:                 provider,
+				metadataModelID:          metaModelID,
+				supportedInputModalities: modalities,
+				hasInputModalities:       hasModalities,
+			}
 			if index, ok := indexByID[id]; ok {
 				out[index].providers = appendUniqueHomeProvider(out[index].providers, provider)
 				out[index].nativeCapabilityRoutes = append(out[index].nativeCapabilityRoutes, route)
+				out[index].inputRoutes = append(out[index].inputRoutes, inputRoute)
 				continue
 			}
 
@@ -1218,16 +1379,18 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 
 			indexByID[id] = len(out)
 			out = append(out, homeModelEntry{
-				id:                     id,
-				created:                homeModelInt64Value(model, "created"),
-				ownedBy:                ownedBy,
-				displayName:            displayName,
-				contextLength:          int(homeModelInt64Value(model, "context_length", "contextLength", "inputTokenLimit", "max_input_tokens")),
-				maxContextLength:       int(homeModelInt64Value(model, "max_context_length", "maxContextLength")),
-				maxCompletionTokens:    int(homeModelInt64Value(model, "max_completion_tokens", "maxCompletionTokens", "outputTokenLimit", "max_tokens")),
-				thinking:               thinking,
-				providers:              appendUniqueHomeProvider(nil, provider),
-				nativeCapabilityRoutes: []registry.NativeCapabilityRoute{route},
+				id:                       id,
+				created:                  homeModelInt64Value(model, "created"),
+				ownedBy:                  ownedBy,
+				displayName:              displayName,
+				contextLength:            int(homeModelInt64Value(model, "context_length", "contextLength", "inputTokenLimit", "max_input_tokens")),
+				maxContextLength:         int(homeModelInt64Value(model, "max_context_length", "maxContextLength")),
+				maxCompletionTokens:      int(homeModelInt64Value(model, "max_completion_tokens", "maxCompletionTokens", "outputTokenLimit", "max_tokens")),
+				thinking:                 thinking,
+				providers:                appendUniqueHomeProvider(nil, provider),
+				nativeCapabilityRoutes:   []registry.NativeCapabilityRoute{route},
+				inputRoutes:              []homeModelInputRoute{inputRoute},
+				supportedInputModalities: modalities,
 			})
 		}
 	}

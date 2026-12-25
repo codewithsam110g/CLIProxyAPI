@@ -260,6 +260,15 @@ func responsesWebsocketErrorMessageFromPayload(payload []byte) *interfaces.Error
 		status = int(gjson.GetBytes(payload, "status_code").Int())
 	}
 	if status <= 0 {
+		status = int(gjson.GetBytes(payload, "response.error.status").Int())
+	}
+	if status <= 0 {
+		status = int(gjson.GetBytes(payload, "response.error.status_code").Int())
+	}
+	if isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
+		status = http.StatusTooManyRequests
+	}
+	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
 

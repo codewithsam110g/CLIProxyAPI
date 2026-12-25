@@ -220,6 +220,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
 				URL: initial.wsURL, Method: "WEBSOCKET", Body: payload, Provider: e.Identifier(), AuthID: auth.ID,
 			})
+			if !sess.beginDuplexCreate(conn) {
+				extendCodexWebsocketReadDeadline(conn)
+			}
 			if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
 				fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
 				return false
@@ -314,6 +317,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					helps.RecordAPIWebsocketRequest(streamCtx, e.cfg, helps.UpstreamRequestLog{
 						URL: initial.wsURL, Method: "WEBSOCKET", Body: payload, Provider: e.Identifier(), AuthID: auth.ID,
 					})
+					if !sess.beginDuplexSteer(conn) {
+						extendCodexWebsocketReadDeadline(conn)
+					}
 					if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
 						fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
 						return
@@ -506,7 +512,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
 					reporter.PublishFailure(ctx, credentialErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
 					return

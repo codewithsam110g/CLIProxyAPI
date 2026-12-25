@@ -1,6 +1,10 @@
 package auth
 
-import "strings"
+import (
+	"strings"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+)
 
 const (
 	AuthKindAPIKey = "apikey"
@@ -28,39 +32,58 @@ const (
 // AuthKind returns the credential kind using explicit metadata first and legacy
 // field-shape fallbacks second.
 func (a *Auth) AuthKind() string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return a.authKindLocked()
+}
+
+func (a *Auth) authKindLocked() string {
 	if a == nil {
 		return ""
 	}
-	if IsCodexUseSIWC(a) {
+	if isCodexUseSIWCLocked(a) {
 		return AuthKindOAuth
 	}
-	if kind := normalizeAuthKind(authAttribute(a, AttributeAuthKind)); kind != "" {
+	if kind := explicitAuthKindLocked(a); kind != "" {
 		return kind
 	}
-	if kind := normalizeAuthKind(authMetadataString(a, AttributeAuthKind)); kind != "" {
-		return kind
-	}
-	if authAttribute(a, AttributeAPIKey) != "" {
+	if authAttributeLocked(a, AttributeAPIKey) != "" {
 		return AuthKindAPIKey
 	}
-	if authHasOAuthMetadata(a) {
+	if authHasOAuthMetadataLocked(a) {
 		return AuthKindOAuth
+	}
+	return ""
+}
+
+func explicitAuthKindLocked(a *Auth) string {
+	if a == nil {
+		return ""
+	}
+	if kind := normalizeAuthKind(authAttributeLocked(a, AttributeAuthKind)); kind != "" {
+		return kind
+	}
+	if kind := normalizeAuthKind(authMetadataStringLocked(a, AttributeAuthKind)); kind != "" {
+		return kind
 	}
 	return ""
 }
 
 // AuthSourceKind returns where the Auth entry came from at runtime.
 func (a *Auth) AuthSourceKind() string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+
 	if a == nil {
 		return ""
 	}
-	if strings.EqualFold(authAttribute(a, AttributeRuntimeOnly), "true") {
+	if strings.EqualFold(authAttributeLocked(a, AttributeRuntimeOnly), "true") {
 		return AuthSourceMemory
 	}
-	if source := normalizeAuthSourceKind(authAttribute(a, AttributeSourceBackend)); source != "" {
+	if source := normalizeAuthSourceKind(authAttributeLocked(a, AttributeSourceBackend)); source != "" {
 		return source
 	}
-	source := authAttribute(a, AttributeSource)
+	source := authAttributeLocked(a, AttributeSource)
 	if source != "" {
 		sourceLower := strings.ToLower(source)
 		if strings.HasPrefix(sourceLower, AuthSourceConfig+":") {
@@ -71,7 +94,7 @@ func (a *Auth) AuthSourceKind() string {
 		}
 		return AuthSourceFile
 	}
-	if authAttribute(a, AttributePath) != "" {
+	if authAttributeLocked(a, AttributePath) != "" {
 		return AuthSourceFile
 	}
 	if strings.TrimSpace(a.FileName) != "" {
@@ -110,12 +133,12 @@ func normalizeAuthSourceKind(source string) string {
 	}
 }
 
-func authHasOAuthMetadata(auth *Auth) bool {
+func authHasOAuthMetadataLocked(auth *Auth) bool {
 	if auth == nil || len(auth.Metadata) == 0 {
 		return false
 	}
 	for _, key := range []string{"access_token", "refresh_token", "id_token", "email", "token_type", "expires_at", "expired"} {
-		if authMetadataString(auth, key) != "" {
+		if authMetadataStringLocked(auth, key) != "" {
 			return true
 		}
 	}
@@ -132,6 +155,12 @@ func authHasOAuthMetadata(auth *Auth) bool {
 }
 
 func authAttribute(auth *Auth, key string) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return authAttributeLocked(auth, key)
+}
+
+func authAttributeLocked(auth *Auth, key string) string {
 	if auth == nil || auth.Attributes == nil {
 		return ""
 	}
@@ -139,6 +168,12 @@ func authAttribute(auth *Auth, key string) string {
 }
 
 func authMetadataString(auth *Auth, key string) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return authMetadataStringLocked(auth, key)
+}
+
+func authMetadataStringLocked(auth *Auth, key string) string {
 	if auth == nil || auth.Metadata == nil {
 		return ""
 	}

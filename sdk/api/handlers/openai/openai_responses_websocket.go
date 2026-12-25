@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -108,6 +109,7 @@ type responsesWebsocketWriter struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
 	closing atomic.Bool
+	pinging atomic.Bool
 }
 
 func newResponsesWebsocketWriter(conn *websocket.Conn) *responsesWebsocketWriter {
@@ -157,25 +159,72 @@ func (w *responsesWebsocketWriter) writePing() error {
 	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
+	w.pinging.Store(true)
+	defer w.pinging.Store(false)
 	if w.closing.Load() {
 		return websocket.ErrCloseSent
 	}
 	return w.conn.WriteControl(websocket.PingMessage, nil, time.Time{})
 }
 
-func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
+// lockForTerminalWrite acquires writeMu for a terminal error or close frame.
+// When a keepalive Ping holds writeMu, it returns false so the caller can
+// hard-close the connection and interrupt a blocked Ping write. When a data
+// write holds writeMu, it waits for the in-flight frame to finish so the
+// terminal payload and close frame are not dropped to an abnormal 1006 close.
+func (w *responsesWebsocketWriter) lockForTerminalWrite() bool {
+	if w.writeMu.TryLock() {
+		return true
+	}
+	if w.pinging.Load() {
+		return false
+	}
+	w.writeMu.Lock()
+	return true
+}
+
+func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReason string) (bool, error) {
 	if w == nil || w.conn == nil {
 		return false, nil
 	}
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
 	}
-	if !w.writeMu.TryLock() {
+	if !w.lockForTerminalWrite() {
+		return false, w.conn.Close()
+	}
+	defer w.writeMu.Unlock()
+
+	closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
+	errWrite := w.conn.WriteControl(websocket.CloseMessage, closePayload, time.Time{})
+	errClose := w.conn.Close()
+	if errWrite != nil {
+		return false, errWrite
+	}
+	return true, errClose
+}
+
+func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
+	return w.closeWithPayloadAndCloseFrame(payload, 0, "")
+}
+
+func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte, closeCode int, closeReason string) (bool, error) {
+	if w == nil || w.conn == nil {
+		return false, nil
+	}
+	if !w.closing.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	if !w.lockForTerminalWrite() {
 		return false, w.conn.Close()
 	}
 	defer w.writeMu.Unlock()
 
 	errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
+	if errWrite == nil && closeCode > 0 {
+		closePayload := websocket.FormatCloseMessage(closeCode, truncateWebsocketCloseReason(closeReason, wsCloseReasonMaxBytes))
+		_ = w.conn.WriteControl(websocket.CloseMessage, closePayload, time.Time{})
+	}
 	errClose := w.conn.Close()
 	if errWrite != nil {
 		return false, errWrite
@@ -196,12 +245,23 @@ func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error) {
 		_, _ = w.closeWithoutError()
 		return
 	}
+	isOverload := isResponsesWebsocketOverloadError(errMsg)
 	payload, errBuild := buildResponsesWebsocketErrorPayload(errMsg)
 	if errBuild != nil {
+		if isOverload {
+			_, _ = w.closeWithCloseFrame(websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, nil))
+			return
+		}
 		_, _ = w.closeWithoutError()
 		return
 	}
-	wrote, errClose := w.closeWithPayload(payload)
+	var wrote bool
+	var errClose error
+	if isOverload {
+		wrote, errClose = w.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
+	} else {
+		wrote, errClose = w.closeWithPayload(payload)
+	}
 	if wrote {
 		log.Infof(
 			"responses websocket: downstream_out disconnect_error event=%s payload=%s",
@@ -698,6 +758,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 		modelName := gjson.GetBytes(requestJSON, "model").String()
 		lastAttemptedAuthID := pinnedAuthID
+		lastAttemptedAuthLabel := ""
+		lastAttemptedAuthProvider := ""
 		attemptedUpstreamMode := responsesWebsocketUpstreamModeUnknown
 		selectedAuthObserved := false
 		nativeRequest := util.IsCodexResponsesLiteRequest(payload, c.Request.Header)
@@ -705,6 +767,23 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		codexDuplexStream.Store(false)
 		pinnedAuthAttempted := false
 		cliCtx, cliCancel := h.GetContextWithCancel(h, c, executionParent)
+		var obsRec observability.Recorder
+		var obsCap *observability.RequestCapture
+		var obsCollector *observability.ResponsesEventCollector
+		turnStart := time.Now().UTC()
+		var firstObsEventAt time.Time
+		if h != nil && h.AuthManager != nil {
+			if rec := h.AuthManager.ObservabilityRecorder(); rec != nil && rec.Enabled() {
+				obsRec = rec
+				turnID := uuid.NewString()
+				obsCap = observability.NewRequestCapture(turnID)
+				obsCap.SetIdentity(passthroughSessionID, "", "", c.ClientIP())
+				obsCap.SetRouting("", "", "", modelName, "", "")
+				cliCtx = observability.WithRequestCapture(cliCtx, obsCap)
+				maxBodyBytes, captureBodies := recorderCaptureSettings(rec)
+				obsCollector = observability.NewResponsesEventCollector(maxBodyBytes, captureBodies)
+			}
+		}
 		cliCtx = cliproxyexecutor.WithDownstreamWebsocket(cliCtx)
 		if duplexInput != nil {
 			cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
@@ -730,6 +809,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			selectedAuth, ok := sessionAuthByID(authID)
 			if !ok || selectedAuth == nil {
 				return
+			}
+			lastAttemptedAuthProvider = selectedAuth.Provider
+			if strings.TrimSpace(selectedAuth.Label) != "" {
+				lastAttemptedAuthLabel = strings.TrimSpace(selectedAuth.Label)
+			} else {
+				lastAttemptedAuthLabel = authID
 			}
 			attemptedUpstreamMode = upstreamModeForAuth(selectedAuth)
 			codexDuplexStream.Store(duplexInput != nil && attemptedUpstreamMode == responsesWebsocketUpstreamModeWS && strings.EqualFold(strings.TrimSpace(selectedAuth.Provider), "codex"))
@@ -775,8 +860,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				toolCacheTurn:            toolCacheTurn,
 				suppressError:            replayPinnedAuthFailure,
 				localInterrupt:           localInterrupt,
+				obsCollector:             obsCollector,
+				onFirstObsEvent: func() {
+					firstObsEventAt = time.Now().UTC()
+				},
 			},
 		)
+		if obsRec != nil && obsCollector != nil {
+			recordResponsesWebsocketTurn(obsRec, c, requestJSON, obsCap, obsCollector, turnStart, firstObsEventAt, modelName, passthroughSessionID, lastAttemptedAuthID, lastAttemptedAuthLabel, lastAttemptedAuthProvider, forwardErrMsg, errForward)
+		}
 		if errForward != nil {
 			wsTerminateErr = errForward
 			switch {

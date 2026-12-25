@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -22,11 +23,6 @@ import (
 )
 
 const defaultAPICallTimeout = 60 * time.Second
-
-const (
-	antigravityOAuthClientID     = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-	antigravityOAuthClientSecret = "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"
-)
 
 var antigravityOAuthTokenURL = "https://oauth2.googleapis.com/token"
 
@@ -209,6 +205,11 @@ func (h *Handler) APICall(c *gin.Context) {
 	if hostOverride != "" {
 		req.Host = hostOverride
 	}
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+		isTrustedAntigravityCloudCodeAPICallTarget(req.URL, hostOverride) &&
+		req.Header.Get(antigravity.AccountTrackHeader) == "" {
+		antigravity.ApplyAccountTrackHeader(req.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
@@ -268,6 +269,25 @@ func tokenValueForAuth(auth *coreauth.Auth) string {
 		}
 	}
 	return ""
+}
+
+func isTrustedAntigravityCloudCodeAPICallTarget(targetURL *url.URL, hostOverride string) bool {
+	if targetURL == nil || !strings.EqualFold(targetURL.Scheme, "https") || !strings.HasPrefix(targetURL.Path, "/v1internal") {
+		return false
+	}
+	if !antigravity.IsCloudCodeV1InternalHost(targetURL.Hostname()) {
+		return false
+	}
+	if trimmedOverride := strings.TrimSpace(hostOverride); trimmedOverride != "" {
+		overrideHost := trimmedOverride
+		if parsed, errParse := url.Parse("https://" + trimmedOverride); errParse == nil && parsed.Hostname() != "" {
+			overrideHost = parsed.Hostname()
+		}
+		if !antigravity.IsCloudCodeV1InternalHost(overrideHost) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) resolveTokenForAuth(ctx context.Context, auth *coreauth.Auth, requestProxyURL string) (string, error) {
@@ -554,38 +574,61 @@ func (h *Handler) refreshAntigravityOAuthAccessToken(ctx context.Context, auth *
 	if tokenURL == "" {
 		tokenURL = "https://oauth2.googleapis.com/token"
 	}
+	clientID, clientSecret := antigravity.OAuthClientCredentials(metadata)
 	form := url.Values{}
-	form.Set("client_id", antigravityOAuthClientID)
-	form.Set("client_secret", antigravityOAuthClientSecret)
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
-
-	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
-	if errReq != nil {
-		return "", errReq
+	if scope := antigravity.UnifiedRefreshScopeForMetadata(metadata); scope != "" {
+		form.Set("scope", scope)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	httpClient := &http.Client{
 		Timeout:   defaultAPICallTimeout,
 		Transport: h.apiCallTransport(auth, requestProxyURL),
 	}
-	resp, errDo := httpClient.Do(req)
-	if errDo != nil {
-		return "", errDo
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
+	doTokenForm := func(values url.Values) (int, []byte, error) {
+		req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(values.Encode()))
+		if errReq != nil {
+			return 0, nil, errReq
 		}
-	}()
-
-	bodyBytes, errRead := io.ReadAll(resp.Body)
-	if errRead != nil {
-		return "", errRead
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, errDo := httpClient.Do(req)
+		if errDo != nil {
+			return 0, nil, errDo
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+		}()
+		body, errRead := io.ReadAll(resp.Body)
+		if errRead != nil {
+			return 0, nil, errRead
+		}
+		return resp.StatusCode, body, nil
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("antigravity oauth token refresh failed: status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+
+	statusCode, bodyBytes, errRefresh := doTokenForm(form)
+	if errRefresh != nil {
+		return "", errRefresh
+	}
+	if (statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices) &&
+		antigravity.HasAICodeScope(form.Get("scope")) &&
+		antigravity.IsUnifiedOAuthScopeRefusal(statusCode, bodyBytes) {
+		fallbackForm := url.Values{}
+		for k, v := range form {
+			fallbackForm[k] = append([]string(nil), v...)
+		}
+		fallbackForm.Set("scope", strings.Join(antigravity.UnifiedBusinessScopes, " "))
+		statusCode, bodyBytes, errRefresh = doTokenForm(fallbackForm)
+		if errRefresh != nil {
+			return "", errRefresh
+		}
+	}
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("antigravity oauth token refresh failed: status %d: %s", statusCode, strings.TrimSpace(string(bodyBytes)))
 	}
 
 	var tokenResp struct {

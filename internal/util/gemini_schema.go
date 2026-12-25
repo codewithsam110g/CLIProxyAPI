@@ -1383,6 +1383,199 @@ func addAdditionalPropertiesHints(jsonStr string) string {
 	return jsonStr
 }
 
+var numericSchemaConstraintKeywords = []string{
+	"minLength", "maxLength",
+	"minItems", "maxItems",
+	"minProperties", "maxProperties",
+}
+
+// protoUppercaseSchemaTypes maps Google Protobuf Schema.Type enum names to
+// standard JSON Schema type names. TYPE_UNSPECIFIED has no JSON Schema
+// equivalent and is left untouched.
+var protoUppercaseSchemaTypes = map[string]string{
+	"STRING":  "string",
+	"NUMBER":  "number",
+	"INTEGER": "integer",
+	"BOOLEAN": "boolean",
+	"ARRAY":   "array",
+	"OBJECT":  "object",
+	"NULL":    "null",
+}
+
+// NormalizeJSONSchemaNumericConstraints converts string-encoded integer values on JSON Schema
+// numeric constraint keywords (minLength, maxLength, minItems, maxItems, minProperties,
+// maxProperties) to JSON numbers, and converts Google Protobuf Schema.Type enum values
+// (both numeric 1..7 and uppercase strings such as "OBJECT"/"STRING") on schema "type"
+// keywords to standard lowercase JSON Schema type strings.
+// Google's Protobuf Schema wire/JSON format can emit int64 constraints as strings and enum
+// types as integers or uppercase names, whereas standard JSON Schema carriers (such as
+// parametersJsonSchema and responseJsonSchema) require numeric constraints and lowercase type names.
+// An already normalized schema is returned unchanged.
+func NormalizeJSONSchemaNumericConstraints(jsonStr string) string {
+	if !hasNumericSchemaConstraintKeyword(jsonStr) && !hasProtoSchemaTypeCandidate(jsonStr) && !strings.Contains(jsonStr, `\u`) {
+		return jsonStr
+	}
+	root := gjson.Parse(jsonStr)
+	if !root.IsObject() {
+		return jsonStr
+	}
+	// Values are spliced by byte offset, so property names never have to survive
+	// a round trip through path escaping.
+	var out strings.Builder
+	copied := 0
+	walkJSONSchemaFields(root, func(key string, val gjson.Result) {
+		replacement, ok := normalizedSchemaFieldValue(key, val)
+		if !ok {
+			return
+		}
+		out.WriteString(jsonStr[copied:val.Index])
+		out.WriteString(replacement)
+		copied = val.Index + len(val.Raw)
+	})
+	if copied == 0 {
+		return jsonStr
+	}
+	out.WriteString(jsonStr[copied:])
+	return out.String()
+}
+
+// normalizedSchemaFieldValue returns the raw JSON replacement for a schema
+// keyword value that uses a Protobuf-only encoding.
+func normalizedSchemaFieldValue(key string, val gjson.Result) (string, bool) {
+	switch key {
+	case "type":
+		switch val.Type {
+		case gjson.Number:
+			if n, ok := parseSchemaNonNegativeInt(val.Raw); ok {
+				if typeName, okType := protoSchemaTypeName(n); okType {
+					return `"` + typeName + `"`, true
+				}
+			}
+		case gjson.String:
+			if typeName, okType := protoUppercaseSchemaTypes[val.Str]; okType {
+				return `"` + typeName + `"`, true
+			}
+		}
+	case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+		if val.Type == gjson.String {
+			if n, ok := parseSchemaNonNegativeInt(val.Str); ok {
+				return strconv.FormatInt(n, 10), true
+			}
+		}
+	}
+	return "", false
+}
+
+// walkJSONSchemaFields visits every keyword of node and its subschemas in
+// document order. Author-chosen names (such as property names) and literal
+// values (such as default or enum) are never reported as keywords.
+func walkJSONSchemaFields(node gjson.Result, visit func(string, gjson.Result)) {
+	if !node.IsObject() {
+		return
+	}
+	node.ForEach(func(key, val gjson.Result) bool {
+		name := key.String()
+		visit(name, val)
+		switch name {
+		case "properties", "patternProperties", "dependentSchemas", "dependencies", "$defs", "definitions":
+			if val.IsObject() {
+				val.ForEach(func(_, propVal gjson.Result) bool {
+					walkJSONSchemaFields(propVal, visit)
+					return true
+				})
+			}
+		case "additionalProperties", "additionalItems", "unevaluatedProperties", "unevaluatedItems",
+			"if", "then", "else", "not", "contains", "propertyNames", "contentSchema":
+			walkJSONSchemaFields(val, visit)
+		case "items", "prefixItems", "anyOf", "any_of", "oneOf", "allOf":
+			if name == "items" && val.IsObject() {
+				walkJSONSchemaFields(val, visit)
+			} else if val.IsArray() {
+				val.ForEach(func(_, item gjson.Result) bool {
+					walkJSONSchemaFields(item, visit)
+					return true
+				})
+			}
+		}
+		return true
+	})
+}
+
+func hasNumericSchemaConstraintKeyword(jsonStr string) bool {
+	for _, key := range numericSchemaConstraintKeywords {
+		if strings.Contains(jsonStr, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasProtoSchemaTypeCandidate(jsonStr string) bool {
+	const token = `"type"`
+	search := jsonStr
+	for {
+		idx := strings.Index(search, token)
+		if idx < 0 {
+			return false
+		}
+		i := idx + len(token)
+		for i < len(search) && isJSONWhitespace(search[i]) {
+			i++
+		}
+		if i < len(search) && search[i] == ':' {
+			i++
+			for i < len(search) && isJSONWhitespace(search[i]) {
+				i++
+			}
+			if i < len(search) {
+				if search[i] >= '1' && search[i] <= '7' {
+					return true
+				}
+				if search[i] == '"' && i+1 < len(search) && search[i+1] >= 'A' && search[i+1] <= 'Z' {
+					return true
+				}
+			}
+		}
+		search = search[idx+len(token):]
+	}
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func protoSchemaTypeName(n int64) (string, bool) {
+	switch n {
+	case 1:
+		return "string", true
+	case 2:
+		return "number", true
+	case 3:
+		return "integer", true
+	case 4:
+		return "boolean", true
+	case 5:
+		return "array", true
+	case 6:
+		return "object", true
+	case 7:
+		return "null", true
+	default:
+		return "", false
+	}
+}
+
+func parseSchemaNonNegativeInt(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != raw {
+		return 0, false
+	}
+	return n, true
+}
+
 var unsupportedConstraints = []string{
 	"minLength", "maxLength", "exclusiveMinimum", "exclusiveMaximum",
 	"pattern", "minItems", "maxItems", "uniqueItems", "contains", "format",

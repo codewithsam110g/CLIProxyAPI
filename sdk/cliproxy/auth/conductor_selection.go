@@ -286,7 +286,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 						}
 						for _, aliasKey := range aliasKeys {
 							if state, hasAliasState := candidateAuth.ModelStates[aliasKey]; hasAliasState {
-								if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now)) {
+								if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now) || modelStateHasRecoveryWatermarks(state)) {
 									if existingTarget, exists := candidateAuth.ModelStates[targetKey]; exists && existingTarget != nil {
 										candidateAuth.ModelStates[targetKey] = mergeModelState(existingTarget, state)
 									} else {
@@ -337,6 +337,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 					continue
 				}
 				clonedState := state.Clone()
+				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
@@ -443,6 +444,7 @@ func (m *Manager) SetSelector(selector Selector) {
 		if stoppable, ok := oldSelector.(StoppableSelector); ok {
 			stoppable.Stop()
 		}
+		balanced.SetObservabilityRecorder(m.ObservabilityRecorder())
 		balanced.reload()
 		m.attachBalancedSelector(selector)
 		m.mu.Lock()

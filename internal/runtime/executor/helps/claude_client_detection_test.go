@@ -444,6 +444,17 @@ func TestDetectClaudeCodeRequestAcceptsHelperSubagentParentSessionID(t *testing.
 	}
 }
 
+func TestDetectClaudeCodeRequestAcceptsHelperIdentityWithEntrypoint(t *testing.T) {
+	identity := `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555","cc_entrypoint":"cli"}`
+	encoded, _ := json.Marshal(identity)
+	payload := []byte(`{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"helper probe"}],"metadata":{"user_id":` + string(encoded) + `}}`)
+
+	detection := DetectClaudeCodeRequest(measuredClaudeCodeHelperHeaders(claudeCodeHelperBetaProfile(true)), payload, false)
+	if !detection.Confirmed || !detection.HelperProfile {
+		t.Fatalf("detection = %#v, want cc_entrypoint helper identity to remain measurable", detection)
+	}
+}
+
 func TestDetectClaudeCodeRequestRejectsHelperIdentityWithUnknownKeys(t *testing.T) {
 	identity := `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555","spoofed":"x"}`
 	encoded, _ := json.Marshal(identity)

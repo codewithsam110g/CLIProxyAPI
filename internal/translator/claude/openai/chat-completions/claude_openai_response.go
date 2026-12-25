@@ -25,6 +25,8 @@ var (
 type ConvertAnthropicResponseToOpenAIParams struct {
 	CreatedAt         int64
 	ResponseID        string
+	Model             string
+	Fallbacks         translatorcommon.ClaudeFallbackChain
 	FinishReason      string
 	Usage             claudeUsageTokens
 	TrailingUsageSent bool
@@ -92,6 +94,13 @@ func (u claudeUsageTokens) OpenAIUsage() (promptTokens, completionTokens, totalT
 	return promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens
 }
 
+func effectiveChatResponseModel(servedModel, requestedModel string) string {
+	if servedModel != "" {
+		return servedModel
+	}
+	return requestedModel
+}
+
 // ConvertClaudeResponseToOpenAI converts Claude Code streaming response format to OpenAI Chat Completions format.
 // This function processes various Claude Code event types and transforms them into OpenAI-compatible JSON responses.
 // It handles text content, tool calls, reasoning content, and usage metadata, outputting responses that match
@@ -122,49 +131,95 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 	root := gjson.ParseBytes(rawJSON)
 	eventType := root.Get("type").String()
 
+	p := (*param).(*ConvertAnthropicResponseToOpenAIParams)
+	activeModel := p.Model
+	if activeModel == "" {
+		activeModel = modelName
+	}
+
 	// Base OpenAI streaming response template
 	template := []byte(`{"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":{},"finish_reason":null}]}`)
 
 	// Set model
-	if modelName != "" {
-		template, _ = sjson.SetBytes(template, "model", modelName)
+	if activeModel != "" {
+		template, _ = sjson.SetBytes(template, "model", activeModel)
 	}
 
 	// Set response ID and creation time
-	if (*param).(*ConvertAnthropicResponseToOpenAIParams).ResponseID != "" {
-		template, _ = sjson.SetBytes(template, "id", (*param).(*ConvertAnthropicResponseToOpenAIParams).ResponseID)
+	if p.ResponseID != "" {
+		template, _ = sjson.SetBytes(template, "id", p.ResponseID)
 	}
-	if (*param).(*ConvertAnthropicResponseToOpenAIParams).CreatedAt > 0 {
-		template, _ = sjson.SetBytes(template, "created", (*param).(*ConvertAnthropicResponseToOpenAIParams).CreatedAt)
+	if p.CreatedAt > 0 {
+		template, _ = sjson.SetBytes(template, "created", p.CreatedAt)
 	}
 
 	switch eventType {
 	case "message_start":
 		// Initialize response with message metadata when a new message begins
 		if message := root.Get("message"); message.Exists() {
-			(*param).(*ConvertAnthropicResponseToOpenAIParams).ResponseID = message.Get("id").String()
-			(*param).(*ConvertAnthropicResponseToOpenAIParams).CreatedAt = time.Now().Unix()
+			p.ResponseID = strings.Clone(message.Get("id").String())
+			p.CreatedAt = time.Now().Unix()
+			p.Fallbacks.Reset()
+			upstreamModel := strings.TrimSpace(message.Get("model").String())
+			if upstreamModel != "" {
+				p.Model = strings.Clone(upstreamModel)
+				activeModel = p.Model
+			}
 
-			template, _ = sjson.SetBytes(template, "id", (*param).(*ConvertAnthropicResponseToOpenAIParams).ResponseID)
-			template, _ = sjson.SetBytes(template, "model", modelName)
-			template, _ = sjson.SetBytes(template, "created", (*param).(*ConvertAnthropicResponseToOpenAIParams).CreatedAt)
+			template, _ = sjson.SetBytes(template, "id", p.ResponseID)
+			if activeModel != "" {
+				template, _ = sjson.SetBytes(template, "model", activeModel)
+			}
+			template, _ = sjson.SetBytes(template, "created", p.CreatedAt)
 
 			// Set initial role to assistant for the response
 			template, _ = sjson.SetBytes(template, "choices.0.delta.role", "assistant")
+			if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, modelName, upstreamModel); ok {
+				if fbBytes := p.Fallbacks.RecordPreToken(fromModel, toModel, "", nil); len(fbBytes) > 0 {
+					template, _ = sjson.SetRawBytes(template, "choices.0.delta.fallback", fbBytes)
+				}
+			}
 
 			// Initialize tool calls accumulator for tracking tool call progress
-			if (*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator == nil {
-				(*param).(*ConvertAnthropicResponseToOpenAIParams).ToolCallsAccumulator = make(map[int]*ToolCallAccumulator)
+			if p.ToolCallsAccumulator == nil {
+				p.ToolCallsAccumulator = make(map[int]*ToolCallAccumulator)
 			}
-			(*param).(*ConvertAnthropicResponseToOpenAIParams).NextToolCallIndex = 0
-			(*param).(*ConvertAnthropicResponseToOpenAIParams).Usage.Merge(message.Get("usage"))
+			p.NextToolCallIndex = 0
+			p.Usage.Merge(message.Get("usage"))
 		}
 		return [][]byte{template}
 
 	case "content_block_start":
-		// Start of a content block (text, tool use, or reasoning)
+		// Start of a content block (text, tool use, fallback boundary, or reasoning)
 		if contentBlock := root.Get("content_block"); contentBlock.Exists() {
 			blockType := contentBlock.Get("type").String()
+
+			if blockType == "fallback" {
+				toModel := strings.TrimSpace(contentBlock.Get("to.model").String())
+				fromModel := strings.TrimSpace(contentBlock.Get("from.model").String())
+				if toModel != "" {
+					p.Model = strings.Clone(toModel)
+					template, _ = sjson.SetBytes(template, "model", p.Model)
+				}
+				fbBytes := p.Fallbacks.RecordBlock(
+					contentBlock,
+					effectiveChatResponseModel(fromModel, modelName),
+					effectiveChatResponseModel(toModel, p.Model),
+					"",
+					nil,
+				)
+				if len(fbBytes) > 0 {
+					template, _ = sjson.SetRawBytes(template, "choices.0.delta.fallback", fbBytes)
+					if allBytes := p.Fallbacks.ArrayBytes(); len(allBytes) > 0 {
+						template, _ = sjson.SetRawBytes(template, "choices.0.delta.fallbacks", allBytes)
+					}
+					return [][]byte{template}
+				}
+				if toModel != "" {
+					return [][]byte{template}
+				}
+				return [][]byte{}
+			}
 
 			if blockType == "tool_use" {
 				// Start of tool call - initialize accumulator to track arguments
@@ -269,8 +324,18 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 
 		// Handle usage information for token counts
 		if usage := root.Get("usage"); usage.Exists() {
-			(*param).(*ConvertAnthropicResponseToOpenAIParams).Usage.Merge(usage)
-			promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens := (*param).(*ConvertAnthropicResponseToOpenAIParams).Usage.OpenAIUsage()
+			if iterModel, newHops := p.Fallbacks.RecordIterations(usage.Get("iterations"), modelName, "", nil); iterModel != "" {
+				p.Model = iterModel
+				template, _ = sjson.SetBytes(template, "model", p.Model)
+				if len(newHops) > 0 {
+					template, _ = sjson.SetRawBytes(template, "choices.0.delta.fallback", p.Fallbacks.Latest())
+					if allBytes := p.Fallbacks.ArrayBytes(); len(allBytes) > 0 {
+						template, _ = sjson.SetRawBytes(template, "choices.0.delta.fallbacks", allBytes)
+					}
+				}
+			}
+			p.Usage.Merge(usage)
+			promptTokens, completionTokens, totalTokens, cachedTokens, cachedCreationTokens := p.Usage.OpenAIUsage()
 			template, _ = sjson.SetBytes(template, "usage.prompt_tokens", promptTokens)
 			template, _ = sjson.SetBytes(template, "usage.completion_tokens", completionTokens)
 			template, _ = sjson.SetBytes(template, "usage.total_tokens", totalTokens)
@@ -292,8 +357,8 @@ func ConvertClaudeResponseToOpenAI(_ context.Context, modelName string, original
 			if p.ResponseID != "" {
 				usageTemplate, _ = sjson.SetBytes(usageTemplate, "id", p.ResponseID)
 			}
-			if modelName != "" {
-				usageTemplate, _ = sjson.SetBytes(usageTemplate, "model", modelName)
+			if activeModel != "" {
+				usageTemplate, _ = sjson.SetBytes(usageTemplate, "model", activeModel)
 			}
 			if p.CreatedAt > 0 {
 				usageTemplate, _ = sjson.SetBytes(usageTemplate, "created", p.CreatedAt)
@@ -360,7 +425,7 @@ func mapAnthropicStopReasonToOpenAI(anthropicReason string) string {
 //
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
-func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
 	rawJSON, _ = translatorcommon.ClaudeMessagesJSONToSSE(rawJSON)
 	chunks := make([][]byte, 0)
 
@@ -381,6 +446,8 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 	var stopReason string
 	var contentParts []string
 	var reasoningParts []string
+	var fallbacks translatorcommon.ClaudeFallbackChain
+	currentContentLen := 0
 	usageTokens := claudeUsageTokens{}
 	toolCallsAccumulator := make(map[int]*ToolCallAccumulator)
 
@@ -393,7 +460,13 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 			// Extract initial message metadata including ID, model, and input token count
 			if message := root.Get("message"); message.Exists() {
 				messageID = message.Get("id").String()
-				model = message.Get("model").String()
+				if m := strings.TrimSpace(message.Get("model").String()); m != "" {
+					model = m
+				}
+				if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, modelName, model); ok {
+					offset := 0
+					fallbacks.RecordPreToken(fromModel, toModel, "content_offset", &offset)
+				}
 				createdAt = time.Now().Unix()
 				usageTokens.Merge(message.Get("usage"))
 			}
@@ -405,6 +478,20 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 				if blockType == "thinking" {
 					// Start of thinking/reasoning content - skip for now as it's handled in delta
 					continue
+				} else if blockType == "fallback" {
+					toModel := strings.TrimSpace(contentBlock.Get("to.model").String())
+					fromModel := strings.TrimSpace(contentBlock.Get("from.model").String())
+					if toModel != "" {
+						model = toModel
+					}
+					offset := currentContentLen
+					fallbacks.RecordBlock(
+						contentBlock,
+						effectiveChatResponseModel(fromModel, modelName),
+						effectiveChatResponseModel(toModel, model),
+						"content_offset",
+						&offset,
+					)
 				} else if blockType == "tool_use" {
 					// Initialize tool call accumulator for this index
 					index := int(root.Get("index").Int())
@@ -423,7 +510,9 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 				case "text_delta":
 					// Accumulate text content
 					if text := delta.Get("text"); text.Exists() {
-						contentParts = append(contentParts, text.String())
+						textStr := text.String()
+						contentParts = append(contentParts, textStr)
+						currentContentLen += len(textStr)
 					}
 				case "thinking_delta":
 					// Accumulate reasoning/thinking content
@@ -458,6 +547,10 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 				}
 			}
 			if usage := root.Get("usage"); usage.Exists() {
+				offset := 0
+				if iterModel, _ := fallbacks.RecordIterations(usage.Get("iterations"), modelName, "content_offset", &offset); iterModel != "" {
+					model = iterModel
+				}
 				usageTokens.Merge(usage)
 			}
 		}
@@ -481,11 +574,15 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 	// Set basic response fields including message ID, creation time, and model
 	out, _ = sjson.SetBytes(out, "id", messageID)
 	out, _ = sjson.SetBytes(out, "created", createdAt)
-	out, _ = sjson.SetBytes(out, "model", model)
+	out, _ = sjson.SetBytes(out, "model", effectiveChatResponseModel(model, modelName))
 
 	// Set message content by combining all text parts
 	messageContent := strings.Join(contentParts, "")
 	out, _ = sjson.SetBytes(out, "choices.0.message.content", messageContent)
+	if latestFB := fallbacks.Latest(); len(latestFB) > 0 {
+		out, _ = sjson.SetRawBytes(out, "choices.0.message.fallback", latestFB)
+		out, _ = sjson.SetRawBytes(out, "choices.0.message.fallbacks", fallbacks.ArrayBytes())
+	}
 
 	// Add reasoning content if available (following OpenAI reasoning format)
 	if len(reasoningParts) > 0 {

@@ -34,7 +34,9 @@ func applyCodexPromptCacheHeadersWithContext(ctx context.Context, from sdktransl
 		requestHeaders = headerSets[0]
 	}
 	var cache helps.CodexCache
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+	isChat := sourceFormatEqual(from, sdktranslator.FormatOpenAI)
+	isClaude := sourceFormatEqual(from, sdktranslator.FormatClaude)
+	if isClaude {
 		modelName := strings.TrimSpace(gjson.GetBytes(rawJSON, "model").String())
 		if modelName == "" {
 			modelName = thinking.ParseSuffix(req.Model).ModelName
@@ -46,13 +48,21 @@ func applyCodexPromptCacheHeadersWithContext(ctx context.Context, from sdktransl
 		if ok {
 			cache = cached
 		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
-		if promptCacheKey := gjson.GetBytes(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
-			cache.ID = promptCacheKey.String()
+	}
+	if cache.ID == "" && (isChat || isClaude || sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse)) {
+		key := gjson.GetBytes(req.Payload, "prompt_cache_key").String()
+		if isChat || isClaude {
+			key = strings.TrimSpace(key)
+		}
+		if key != "" {
+			cache.ID = key
 		}
 	}
 	if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
+	}
+	if cache.ID == "" && (isChat || isClaude) {
+		cache.ID = helps.CodexHeaderSessionUUID(ctx, req.Metadata)
 	}
 
 	if cache.ID != "" {

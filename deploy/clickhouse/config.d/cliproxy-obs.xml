@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <!-- Bind exclusively to loopback so ClickHouse is never reachable from LAN/Internet -->
+    <listen_host>127.0.0.1</listen_host>
+    <http_port>8123</http_port>
+    <tcp_port>9000</tcp_port>
+
+    <!-- Memory and concurrency caps tuned for the homelab VM -->
+    <max_server_memory_usage>1610612736</max_server_memory_usage>
+    <max_concurrent_queries>16</max_concurrent_queries>
+
+    <!-- Disable bulky internal trace logs so system.* never exhausts the 45 GiB root disk -->
+    <query_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <part_log remove="1"/>
+    <text_log remove="1"/>
+    <session_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+
+    <logger>
+        <level>warning</level>
+        <console>false</console>
+    </logger>
+</clickhouse>

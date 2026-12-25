@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -156,6 +157,8 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes, not ordered reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -862,9 +865,8 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {
@@ -1364,6 +1366,7 @@ func (r *ModelRegistry) IsModelQuotaExceededForClient(clientID, modelID string) 
 }
 
 // GetAvailableModels returns all models that have at least one available client
+// in deterministic model ID order.
 // Parameters:
 //   - handlerType: The handler type to filter models for (e.g., "openai", "claude", "gemini")
 //
@@ -1511,19 +1514,49 @@ func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
 }
 
 func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.Time) ([]map[string]any, time.Time) {
-	models := make([]map[string]any, 0, len(r.models))
+	type availableModelEntry struct {
+		key  string
+		id   string
+		info *ModelInfo
+	}
+	entries := make([]availableModelEntry, 0, len(r.models))
 	var expiresAt time.Time
 
-	for _, registration := range r.models {
+	for modelID, registration := range r.models {
 		available, registrationExpiresAt := modelRegistrationAvailability(registration, now)
 		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
 			expiresAt = registrationExpiresAt
 		}
-		if !available || registration == nil {
+		if !available || registration == nil || registration.Info == nil {
 			continue
 		}
 
-		model := r.convertModelToMap(registration.Info, handlerType)
+		id := registration.Info.ID
+		if id == "" {
+			id = modelID
+		}
+		entries = append(entries, availableModelEntry{
+			key:  modelID,
+			id:   id,
+			info: registration.Info,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		leftTrim := strings.TrimSpace(entries[i].id)
+		rightTrim := strings.TrimSpace(entries[j].id)
+		if leftTrim != rightTrim {
+			return leftTrim < rightTrim
+		}
+		if entries[i].id != entries[j].id {
+			return entries[i].id < entries[j].id
+		}
+		return entries[i].key < entries[j].key
+	})
+
+	models := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		model := r.convertModelToMap(entry.info, handlerType)
 		if model != nil {
 			models = append(models, model)
 		}

@@ -4,6 +4,8 @@ package watcher
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	"gopkg.in/yaml.v3"
 
@@ -33,6 +36,14 @@ type authDirProvider interface {
 type Watcher struct {
 	configPath                 string
 	authDir                    string
+	watchMu                    sync.Mutex
+	started                    bool
+	watchedConfigFile          string
+	watchedConfigTarget        string
+	watchedConfigIsSymlink     bool
+	watchedConfigInfo          os.FileInfo
+	watchedConfigDir           string
+	watchedAuthDir             string
 	config                     *config.Config
 	clientsMutex               sync.RWMutex
 	authRescanMu               sync.Mutex
@@ -168,9 +179,59 @@ func (w *Watcher) Stop() error {
 func (w *Watcher) SetConfig(cfg *config.Config) {
 	cloned := cfg.CloneForRuntime()
 	w.clientsMutex.Lock()
-	defer w.clientsMutex.Unlock()
+	if cloned != nil {
+		if w.mirroredAuthDir != "" {
+			cloned.AuthDir = w.mirroredAuthDir
+			w.authDir = w.mirroredAuthDir
+		} else if trimmedAuthDir := strings.TrimSpace(cloned.AuthDir); trimmedAuthDir != "" {
+			if resolvedAuthDir, errResolveAuthDir := util.ResolveAuthDir(trimmedAuthDir); errResolveAuthDir == nil && resolvedAuthDir != "" {
+				cloned.AuthDir = resolvedAuthDir
+				w.authDir = resolvedAuthDir
+			} else if w.authDir == "" {
+				w.authDir = trimmedAuthDir
+			}
+		}
+	}
 	w.config = cloned
 	w.oldConfigYaml, _ = yaml.Marshal(cloned)
+	w.clientsMutex.Unlock()
+	w.syncAuthDirWatch()
+}
+
+func (w *Watcher) currentAuthDirLocked() string {
+	if w == nil {
+		return ""
+	}
+	if authDir := strings.TrimSpace(w.authDir); authDir != "" {
+		return authDir
+	}
+	if w.config != nil {
+		if cfgAuthDir := strings.TrimSpace(w.config.AuthDir); cfgAuthDir != "" {
+			if resolved, errResolve := util.ResolveAuthDir(cfgAuthDir); errResolve == nil && resolved != "" {
+				return resolved
+			}
+			return cfgAuthDir
+		}
+	}
+	return ""
+}
+
+func (w *Watcher) currentAuthDir() string {
+	if w == nil {
+		return ""
+	}
+	w.clientsMutex.RLock()
+	defer w.clientsMutex.RUnlock()
+	return w.currentAuthDirLocked()
+}
+
+func (w *Watcher) isPathInAuthDir(path, authDir string) bool {
+	normalizedPath := w.normalizeAuthPath(path)
+	normalizedDir := w.normalizeAuthPath(authDir)
+	if normalizedPath == "" || normalizedDir == "" {
+		return false
+	}
+	return w.sameNormalizedAuthPath(filepath.Dir(normalizedPath), normalizedDir)
 }
 
 // SetPluginAuthParser updates the plugin auth parser used for file auth synthesis.

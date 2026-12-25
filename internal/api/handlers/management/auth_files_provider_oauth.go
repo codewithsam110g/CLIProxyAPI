@@ -372,7 +372,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 	}
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", antigravity.CallbackPort)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	pkceCodes, errPKCE := antigravity.GeneratePKCECodes()
+	if errPKCE != nil {
+		log.Errorf("Failed to generate PKCE codes: %v", errPKCE)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate PKCE codes"})
+		return
+	}
+	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	RegisterOAuthSession(state, "antigravity")
 
@@ -435,7 +441,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			time.Sleep(500 * time.Millisecond)
 		}
 
-		tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, authCode, redirectURI)
+		tokenResp, errToken := authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, authCode, redirectURI, pkceCodes.CodeVerifier)
 		if errToken != nil {
 			log.Errorf("Failed to exchange token: %v", errToken)
 			SetOAuthSessionError(state, "Failed to exchange token")
@@ -464,6 +470,9 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 
 		projectID := ""
 		if accessToken != "" {
+			authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(map[string]any{
+				antigravity.OAuthClientMetadataKey: tokenResp.OAuthClient,
+			}))
 			fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
 			if errProject != nil {
 				log.Warnf("antigravity: failed to fetch project ID: %v", errProject)
@@ -487,6 +496,13 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 		if projectID != "" {
 			metadata["project_id"] = projectID
+		}
+		if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
+			metadata["scope"] = scope
+			metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
+		}
+		if oauthClient := strings.TrimSpace(tokenResp.OAuthClient); oauthClient != "" {
+			metadata[antigravity.OAuthClientMetadataKey] = oauthClient
 		}
 
 		fileName := antigravity.CredentialFileName(email)

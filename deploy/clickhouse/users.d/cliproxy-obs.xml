@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <users>
+        <cliproxy_obs>
+            <!-- Replace PASSWORD_SHA256_PLACEHOLDER before activation (sha256sum of the secret) -->
+            <password_sha256_hex>PASSWORD_SHA256_PLACEHOLDER</password_sha256_hex>
+            <networks>
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT CREATE DATABASE, CREATE TABLE, ALTER, INSERT, SELECT ON cliproxy_obs.*</query>
+                <query>GRANT SELECT ON system.parts</query>
+            </grants>
+        </cliproxy_obs>
+    </users>
+</clickhouse>

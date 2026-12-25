@@ -1,23 +1,18 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/andybalholm/brotli"
 	"github.com/google/uuid"
-	"github.com/klauspost/compress/zstd"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -48,6 +43,7 @@ const (
 	claudeDangerousToolUseBeta       = "dangerous-tool-use-2026-09-03"
 	claudeAdvisorToolBeta            = "advisor-tool-2026-03-01"
 	claudeAdvancedToolUseBeta        = "advanced-tool-use-2025-11-20"
+	claudeToolProvenanceBeta         = "tool-provenance-2026-10-26"
 	claudeEffortBeta                 = "effort-2025-11-24"
 	claudeServerSideFallbackBeta     = "server-side-fallback-2026-06-01"
 	claudeFallbackCreditBeta         = "fallback-credit-2026-06-01"
@@ -70,7 +66,7 @@ const (
 //
 // redact-thinking-2026-02-12 belongs here because cloaked requests always claim
 // cc_entrypoint=cli; the "sdk-cli" entrypoint omits it. It is still dropped for
-// requests that carry thinking.display, see claudeThinkingDisplaySet.
+// requests that carry thinking.display, see claudeThinkingDisplaySetFromSummary.
 var claudeCodeCLIConstantBetas = []string{
 	"interleaved-thinking-2025-05-14",
 	claudeRedactThinkingBeta,
@@ -107,6 +103,7 @@ var claudeManagedBetaSet = func() map[string]bool {
 		claudeDangerousToolUseBeta,
 		claudeAdvisorToolBeta,
 		claudeAdvancedToolUseBeta,
+		claudeToolProvenanceBeta,
 		claudeEffortBeta,
 		claudeServerSideFallbackBeta,
 		claudeFallbackCreditBeta,
@@ -162,6 +159,7 @@ func isManagedClaudeBeta(beta string) bool {
 //	11 mid-conversation-tool-changes-2026-07-01  models accepting a role=system turn, except Sonnet 5
 //	12 inline-tools-2026-09-15            inline tool_addition blocks, or requested
 //	13 advisor-tool-2026-03-01            requests declaring advisor tools or requesting advisor beta
+//	13b tool-provenance-2026-10-26        every non-probe/helper request, or requested
 //	14 thinking-token-count-2026-05-13    every request except quota probes
 //	15 advanced-tool-use-2025-11-20       requests using tool search or another advanced tool-use feature
 //	16 mid-conversation-system-clear-at-2026-08-21  progress-display models, messages with clear_at, or requested
@@ -183,10 +181,20 @@ func isManagedClaudeBeta(beta string) bool {
 // An empty body keeps the optimistic role=system default, matching the cloaking
 // policy for unknown and future model IDs.
 func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool) string {
+	return claudeCodeCLIBetasForEntrypoint(body, requested, oauthToken, "cli")
+}
+
+func claudeCodeCLIBetasForEntrypoint(body []byte, requested map[string]bool, oauthToken bool, entrypoint string) string {
+	summary := helps.ParseClaudeRequestBodySummary(body)
+	return claudeCodeCLIBetasForEntrypointFromSummary(&summary, requested, oauthToken, entrypoint)
+}
+
+func claudeCodeCLIBetasForEntrypointFromSummary(summary *helps.ClaudeRequestBodySummary, requested map[string]bool, oauthToken bool, entrypoint string) string {
 	betas := make([]string, 0, len(claudeCodeCLIConstantBetas)+len(claudeCodeTrailingBetas)+12)
-	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
-	isQuotaProbe := helps.IsClaudeQuotaProbeRequest(body)
-	model := gjson.GetBytes(body, "model").String()
+	isQuotaProbe := summary.IsQuotaProbe()
+	isProbeOrHelper := isQuotaProbe || summary.IsTitleHelper()
+	model := summary.Model()
+	usesLegacyReminder := util.IsClaudeLegacySystemReminderModel(model)
 	claudeCodeAfterScope := isClaudeHaiku55Model(model)
 	if !isQuotaProbe && !claudeCodeAfterScope {
 		betas = append(betas, claudeCodeBeta)
@@ -197,7 +205,7 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if requested[claudeContext1MBeta] {
 		betas = append(betas, claudeContext1MBeta)
 	}
-	redactThinking := !claudeThinkingDisplaySet(body)
+	redactThinking := !claudeThinkingDisplaySetFromSummary(summary) && !strings.EqualFold(strings.TrimSpace(entrypoint), "sdk-cli")
 	for _, beta := range claudeCodeCLIConstantBetas {
 		if beta == claudeRedactThinkingBeta && !redactThinking {
 			continue
@@ -207,56 +215,60 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if !isQuotaProbe && claudeCodeAfterScope {
 		betas = append(betas, claudeCodeBeta)
 	}
-	if !claudeUsesLegacySystemReminder(body) {
+	if !usesLegacyReminder {
 		if requested[claudeMidConvSystemBeta] {
 			betas = append(betas, claudeMidConvSystemBeta)
 		}
-		if claudeIncludePerTurnControl(body, requested) {
+		if requested[claudePerTurnControlBeta] || claudeModelHasPerTurnEffort(model) {
 			betas = append(betas, claudePerTurnControlBeta)
 		}
-		if claudeIncludePerTurnTiming(body, requested) {
+		if claudeIncludePerTurnTimingFromSummary(summary, requested) {
 			betas = append(betas, claudePerTurnTimingBeta)
 		}
 		if !isClaudeSonnet5Model(model) {
 			betas = append(betas, claudeMidConvToolChangesBeta)
 		}
-		if claudeIncludeInlineTools(body, requested) {
+		if requested[claudeInlineToolsBeta] || summary.HasInlineToolAddition() {
 			betas = append(betas, claudeInlineToolsBeta)
 		}
 	} else {
 		// Legacy models have no mid-conversation slot. A caller that still names
 		// these betas keeps them, in the same relative order, ahead of effort.
-		if claudeIncludePerTurnControl(body, requested) {
+		if requested[claudePerTurnControlBeta] || claudeModelHasPerTurnEffort(model) {
 			betas = append(betas, claudePerTurnControlBeta)
 		}
-		if claudeIncludePerTurnTiming(body, requested) {
+		if claudeIncludePerTurnTimingFromSummary(summary, requested) {
 			betas = append(betas, claudePerTurnTimingBeta)
 		}
 	}
-	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
+	if requested[claudeAdvisorToolBeta] || summary.HasAdvisorTool() {
 		betas = append(betas, claudeAdvisorToolBeta)
+	}
+	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
 	}
 	if !isQuotaProbe || requested[claudeThinkingTokenCountBeta] {
 		betas = append(betas, claudeThinkingTokenCountBeta)
 	}
-	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
+	if requested[claudeAdvancedToolUseBeta] || summary.UsesAdvancedToolUse() {
 		betas = append(betas, claudeAdvancedToolUseBeta)
 	}
-	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
+	if !usesLegacyReminder && (requested[claudeMidConvSystemClearAtBeta] || claudeModelUsesProgressDisplay(model) || summary.HasMessageClearAt()) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
 	}
-	if claudeRequestSupportsEffort(body, requested) {
+	if claudeRequestSupportsEffortFromSummary(summary) {
 		betas = append(betas, claudeEffortBeta)
 	}
-	if requested[claudeDangerousToolUseBeta] || gjson.GetBytes(body, "safeguards").Exists() {
+	if requested[claudeDangerousToolUseBeta] || summary.HasSafeguards() {
 		betas = append(betas, claudeDangerousToolUseBeta)
 	}
-	if !isProbeOrHelper && (requested[claudeServerSideFallbackBeta] || gjson.GetBytes(body, "fallbacks").Exists()) {
+	hasFallbacks := summary.HasFallbacks()
+	if !isProbeOrHelper && (requested[claudeServerSideFallbackBeta] || hasFallbacks) {
 		betas = append(betas, claudeServerSideFallbackBeta)
 	}
 	shouldIncludeFallbackCredit := requested[claudeFallbackCreditBeta] ||
-		gjson.GetBytes(body, "fallback_credit_token").Exists() ||
-		(oauthToken && gjson.GetBytes(body, "fallbacks").Exists())
+		summary.HasFallbackCreditToken() ||
+		(oauthToken && hasFallbacks)
 	if shouldIncludeFallbackCredit {
 		betas = append(betas, claudeFallbackCreditBeta)
 	}
@@ -268,39 +280,77 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 			betas = append(betas, beta)
 		}
 	}
-	thinkingType := gjson.GetBytes(body, "thinking.type").String()
-	if requested[claudeThinkingBindingBeta] || gjson.GetBytes(body, "thinking.block_binding").Exists() ||
-		(claudeModelUsesProgressDisplay(gjson.GetBytes(body, "model").String()) && thinkingType == "adaptive") {
+	thinkingType := summary.ThinkingType()
+	if requested[claudeThinkingBindingBeta] || summary.HasThinkingBlockBinding() ||
+		(!isProbeOrHelper && claudeModelUsesProgressDisplay(model) && thinkingType != "disabled") {
 		betas = append(betas, claudeThinkingBindingBeta)
 	}
-	if !isProbeOrHelper && thinkingType != "disabled" && (requested[claudeThinkingDisplayUpdatesBeta] || claudeThinkingDisplayUpdates(body)) {
+	if !isProbeOrHelper && thinkingType != "disabled" && (requested[claudeThinkingDisplayUpdatesBeta] || claudeThinkingDisplayUpdatesFromSummary(summary)) {
 		betas = append(betas, claudeThinkingDisplayUpdatesBeta)
 	}
 	if requested[claudeThinkingResumptionBeta] {
 		betas = append(betas, claudeThinkingResumptionBeta)
 	}
-	if claudeRequestUsesFastMode(body, requested) {
+	if claudeRequestUsesFastModeFromSummary(summary, requested) {
 		betas = append(betas, claudeFastModeBeta)
 	}
 	if requested[claudeAFKModeBeta] {
 		betas = append(betas, claudeAFKModeBeta)
 	}
 	if !isProbeOrHelper {
-		includeExtended := (oauthToken && !helps.IsClaudeSubagentRequest(nil, body)) ||
+		includeExtended := (oauthToken && !summary.IsSubagentBody()) ||
 			requested[claudeExtendedCacheTTLBeta] ||
-			helps.ClaudePayloadHas1hTTL(body)
+			summary.Has1hTTL()
 		if includeExtended {
 			betas = append(betas, claudeExtendedCacheTTLBeta)
 		}
 	}
-	if requested[claudePromptCachingEvictBeta] || bytes.Contains(body, []byte(`"evict_on_complete"`)) {
+	if requested[claudePromptCachingEvictBeta] || summary.HasEvictOnComplete() {
 		betas = append(betas, claudePromptCachingEvictBeta)
 	}
-	if diagnostics := gjson.GetBytes(body, "diagnostics"); diagnostics.IsObject() {
+	if summary.HasDiagnosticsObject() {
 		betas = append(betas, claudeCacheDiagnosisBeta)
 	}
-	if requested[claudeMessageThreadsBeta] || gjson.GetBytes(body, "thread").IsObject() {
+	if requested[claudeMessageThreadsBeta] || summary.HasThreadObject() {
 		betas = append(betas, claudeMessageThreadsBeta)
+	}
+	return strings.Join(betas, ",")
+}
+
+// claudePassthroughFirstPartyBaselineFromSummary builds only the subset of
+// baseline betas that mergeClaudePassthroughFirstPartyBetas can merge into a
+// confirmed native client's incoming Anthropic-Beta header. Every beta in that
+// subset is in claudeFirstPartyBetaCanonicalOrder, so unrelated betas (such as
+// per-turn timing, inline tools, or prompt-caching-evict) are never read and
+// do not need to scan messages or the full body.
+func claudePassthroughFirstPartyBaselineFromSummary(summary *helps.ClaudeRequestBodySummary, requested map[string]bool, oauthToken bool) string {
+	betas := make([]string, 0, 6)
+	isQuotaProbe := summary.IsQuotaProbe()
+	isProbeOrHelper := isQuotaProbe || summary.IsTitleHelper()
+	model := summary.Model()
+	betas = append(betas, "prompt-caching-scope-2026-01-05")
+	if (!isQuotaProbe && !isProbeOrHelper) || requested[claudeToolProvenanceBeta] {
+		betas = append(betas, claudeToolProvenanceBeta)
+	}
+	if !util.IsClaudeLegacySystemReminderModel(model) &&
+		(requested[claudeMidConvSystemClearAtBeta] || claudeModelUsesProgressDisplay(model) || summary.HasMessageClearAt()) {
+		betas = append(betas, claudeMidConvSystemClearAtBeta)
+	}
+	thinkingType := summary.ThinkingType()
+	if requested[claudeThinkingBindingBeta] || summary.HasThinkingBlockBinding() ||
+		(!isProbeOrHelper && claudeModelUsesProgressDisplay(model) && thinkingType != "disabled") {
+		betas = append(betas, claudeThinkingBindingBeta)
+	}
+	if !isProbeOrHelper {
+		includeExtended := (oauthToken && !summary.IsSubagentBody()) ||
+			requested[claudeExtendedCacheTTLBeta] ||
+			summary.Has1hTTL()
+		if includeExtended {
+			betas = append(betas, claudeExtendedCacheTTLBeta)
+		}
+	}
+	if summary.HasDiagnosticsObject() {
+		betas = append(betas, claudeCacheDiagnosisBeta)
 	}
 	return strings.Join(betas, ",")
 }
@@ -518,137 +568,51 @@ func claudeModelHasPerTurnTiming(model string) bool {
 		strings.HasPrefix(model, "claude-mythos-5.2")
 }
 
-// claudeIncludePerTurnControl also covers the models Claude Code 2.1.321 sends
-// per-turn-control-2026-07-01 for on every main-thread request.
-func claudeIncludePerTurnControl(body []byte, requested map[string]bool) bool {
-	if requested[claudePerTurnControlBeta] {
-		return true
-	}
-	return claudeModelHasPerTurnEffort(gjson.GetBytes(body, "model").String())
-}
-
 func claudeIncludePerTurnTiming(body []byte, requested map[string]bool) bool {
 	if requested[claudePerTurnTimingBeta] {
 		return true
 	}
-	if !claudeModelHasPerTurnTiming(gjson.GetBytes(body, "model").String()) {
+	summary := helps.ParseClaudeRequestBodySummary(body)
+	return claudeIncludePerTurnTimingFromSummary(&summary, requested)
+}
+
+func claudeIncludePerTurnTimingFromSummary(summary *helps.ClaudeRequestBodySummary, requested map[string]bool) bool {
+	if requested[claudePerTurnTimingBeta] {
+		return true
+	}
+	if !claudeModelHasPerTurnTiming(summary.Model()) {
 		return false
 	}
-	if gjson.GetBytes(body, "output_config.timing").Exists() {
+	if summary.HasOutputConfigTiming() {
 		return true
 	}
-	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
-		if msg.Get("output_config.timing").Exists() {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+	return summary.HasMessagePerTurnTiming()
 }
 
-func claudeIncludeInlineTools(body []byte, requested map[string]bool) bool {
-	if requested[claudeInlineToolsBeta] {
+func claudeRequestSupportsEffortFromSummary(summary *helps.ClaudeRequestBodySummary) bool {
+	if !summary.HasBody() {
 		return true
 	}
-	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
-		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
-			if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "tool_addition") && block.Get("tool.definition").Exists() {
-				found = true
-				return false
-			}
-			return true
-		})
-		return !found
-	})
-	return found
-}
-
-func claudeIncludeMidConvClearAt(body []byte, requested map[string]bool) bool {
-	if requested[claudeMidConvSystemClearAtBeta] || claudeModelUsesProgressDisplay(gjson.GetBytes(body, "model").String()) {
-		return true
+	if summary.IsProbeOrHelper() {
+		return false
 	}
-	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
-		if msg.Get("clear_at").Exists() {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func claudeRequestSupportsEffort(body []byte, requested map[string]bool) bool {
-	if len(body) > 0 {
-		if helps.IsClaudeProbeOrHelperRequest(body) {
-			return false
-		}
-		model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
-		// Haiku 5.5 is the first Haiku that Claude Code 2.1.321 sends effort for.
-		if isClaudeHaikuModel(model) && !isClaudeHaiku55Model(model) {
-			return false
-		}
-		thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
-		if thinkingType == "disabled" {
-			return false
-		}
+	model := strings.ToLower(strings.TrimSpace(summary.Model()))
+	// Haiku 5.5 is the first Haiku that Claude Code 2.1.321 sends effort for.
+	if isClaudeHaikuModel(model) && !isClaudeHaiku55Model(model) {
+		return false
 	}
-	if requested[claudeEffortBeta] {
-		return true
+	if strings.ToLower(strings.TrimSpace(summary.ThinkingType())) == "disabled" {
+		return false
 	}
 	return true
 }
 
-func claudeThinkingDisplayUpdates(body []byte) bool {
-	display := gjson.GetBytes(body, "thinking.display")
-	return display.Type == gjson.String && strings.EqualFold(strings.TrimSpace(display.String()), "updates")
+func claudeThinkingDisplayUpdatesFromSummary(summary *helps.ClaudeRequestBodySummary) bool {
+	display, ok := summary.ThinkingDisplay()
+	return ok && strings.EqualFold(strings.TrimSpace(display), "updates")
 }
 
-// claudeBodyUsesAdvancedToolUse reports whether the request needs
-// advanced-tool-use-2025-11-20. Claude Code 2.1.258 adds the beta only while
-// tool search is active, which puts a tool_search_tool_* server tool and
-// defer_loading tools on the wire; plain tool declarations no longer carry it
-// (measured 2026-09-02: 158 inline tools, no beta). Tool use examples
-// (input_examples) and programmatic tool calling (allowed_callers) sit behind
-// the same beta and are just as visible in the body, so callers using them keep
-// working without requesting the beta explicitly.
-func claudeBodyUsesAdvancedToolUse(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
-	if !tools.IsArray() {
-		return false
-	}
-	for _, tool := range tools.Array() {
-		toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
-		if strings.HasPrefix(toolType, "tool_search_tool_") {
-			return true
-		}
-		if tool.Get("defer_loading").Bool() || tool.Get("input_examples").Exists() || tool.Get("allowed_callers").Exists() {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeBodyHasAdvisorTool reports whether the request body declares an
-// advisor server tool.
-func claudeBodyHasAdvisorTool(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
-	if !tools.IsArray() {
-		return false
-	}
-	for _, tool := range tools.Array() {
-		toolType := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
-		if strings.HasPrefix(toolType, "advisor_") {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeThinkingDisplaySet reports whether the request carries a thinking.display
+// claudeThinkingDisplaySetFromSummary reports whether the request carries a thinking.display
 // value. Claude Code 2.1.220 and redact-thinking-2026-02-12 are mutually
 // exclusive by construction: the beta is only appended while thinking summaries
 // are off, and the request builder removes it again whenever a display value is
@@ -658,9 +622,9 @@ func claudeBodyHasAdvisorTool(body []byte) bool {
 // claude-opus-4-8: display=summarized yields thinking text only when the beta is
 // absent, and a native 2.1.220 CLI run with showThinkingSummaries enabled sends
 // display=summarized without the beta.
-func claudeThinkingDisplaySet(body []byte) bool {
-	display := gjson.GetBytes(body, "thinking.display")
-	return display.Type == gjson.String && strings.TrimSpace(display.String()) != ""
+func claudeThinkingDisplaySetFromSummary(summary *helps.ClaudeRequestBodySummary) bool {
+	display, ok := summary.ThinkingDisplay()
+	return ok && strings.TrimSpace(display) != ""
 }
 
 // claudeRequestUsesFastMode reports whether the request selects the fast service
@@ -675,6 +639,14 @@ func claudeRequestUsesFastMode(body []byte, requested map[string]bool) bool {
 	}
 	speed := gjson.GetBytes(body, "speed")
 	return speed.Type == gjson.String && strings.EqualFold(strings.TrimSpace(speed.String()), "fast")
+}
+
+func claudeRequestUsesFastModeFromSummary(summary *helps.ClaudeRequestBodySummary, requested map[string]bool) bool {
+	if requested[claudeFastModeBeta] {
+		return true
+	}
+	speed, ok := summary.Speed()
+	return ok && strings.EqualFold(strings.TrimSpace(speed), "fast")
 }
 
 // claudeCountTokensBetas is the fixed profile Claude Code 2.1.220 sends to
@@ -757,6 +729,196 @@ func withClaudeOAuthCredentialBetas(betas string, includeExtendedCacheTTL bool) 
 	return strings.Join(parts, ",")
 }
 
+// claudePassthroughFirstPartyBetas lists the first-party betas that genuine
+// Claude Code drops when ANTHROPIC_BASE_URL points somewhere other than
+// api.anthropic.com. When CPA proxies confirmed Claude Code upstream to
+// api.anthropic.com, any of these present in the measured baseline are merged
+// back into the incoming beta header in first-party wire order.
+var claudePassthroughFirstPartyBetas = map[string]bool{
+	"prompt-caching-scope-2026-01-05": true,
+	claudeToolProvenanceBeta:          true,
+	claudeMidConvSystemClearAtBeta:    true,
+	claudeThinkingBindingBeta:         true,
+	claudeCacheDiagnosisBeta:          true,
+}
+
+func claudePassthroughEntrypoint(body []byte, incomingHeaders http.Header) string {
+	summary := helps.ParseClaudeRequestBodySummary(body)
+	if ep := extractClaudeBillingTagValue(summary.BillingSystemText(), "cc_entrypoint"); ep != "" {
+		return ep
+	}
+	if ua := helps.HeaderValueCaseInsensitive(incomingHeaders, "User-Agent"); ua != "" {
+		if start := strings.Index(ua, "(external,"); start >= 0 {
+			rest := ua[start+len("(external,"):]
+			if end := strings.IndexByte(rest, ')'); end >= 0 {
+				if ep := strings.TrimSpace(rest[:end]); ep != "" {
+					return ep
+				}
+			}
+		}
+	}
+	return "cli"
+}
+
+// claudeFirstPartyBetaCanonicalOrder defines the relative wire order of known
+// Claude Code betas so passthrough anchor placement remains accurate even when
+// a caller declares thread capabilities (such as effort or thinking-display-updates)
+// that are omitted from the current turn's baseline (e.g. thinking.type=disabled).
+var claudeFirstPartyBetaCanonicalOrder = []string{
+	claudeCodeBeta,
+	claudeOAuthBeta,
+	claudeContext1MBeta,
+	"interleaved-thinking-2025-05-14",
+	claudeRedactThinkingBeta,
+	"context-management-2025-06-27",
+	"prompt-caching-scope-2026-01-05",
+	claudeMidConvSystemBeta,
+	claudePerTurnControlBeta,
+	claudePerTurnTimingBeta,
+	claudeMidConvToolChangesBeta,
+	claudeInlineToolsBeta,
+	claudeAdvisorToolBeta,
+	claudeToolProvenanceBeta,
+	claudeThinkingTokenCountBeta,
+	claudeAdvancedToolUseBeta,
+	claudeMidConvSystemClearAtBeta,
+	claudeEffortBeta,
+	claudeDangerousToolUseBeta,
+	claudeServerSideFallbackBeta,
+	claudeFallbackCreditBeta,
+	claudeStructuredOutputsBeta,
+	claudeThinkingBindingBeta,
+	claudeThinkingDisplayUpdatesBeta,
+	claudeThinkingResumptionBeta,
+	claudeFastModeBeta,
+	claudeAFKModeBeta,
+	claudeExtendedCacheTTLBeta,
+	claudePromptCachingEvictBeta,
+	claudeCacheDiagnosisBeta,
+	claudeMessageThreadsBeta,
+}
+
+func mergeClaudePassthroughFirstPartyBetas(incomingBetas, baselineBetas string, includeExtendedCacheTTL bool) string {
+	parts := make([]string, 0, 20)
+	seen := make(map[string]bool, 20)
+	for _, beta := range strings.Split(incomingBetas, ",") {
+		if beta = strings.TrimSpace(beta); beta != "" && !seen[beta] {
+			parts = append(parts, beta)
+			seen[beta] = true
+		}
+	}
+	baseline := make([]string, 0, 20)
+	for _, beta := range strings.Split(baselineBetas, ",") {
+		if beta = strings.TrimSpace(beta); beta != "" {
+			baseline = append(baseline, beta)
+		}
+	}
+	indexInParts := func(target string) int {
+		for idx, existing := range parts {
+			if existing == target {
+				return idx
+			}
+		}
+		return -1
+	}
+	canonicalIndex := func(target string) int {
+		for idx, known := range claudeFirstPartyBetaCanonicalOrder {
+			if known == target {
+				return idx
+			}
+		}
+		return -1
+	}
+	for i, beta := range baseline {
+		allowed := claudePassthroughFirstPartyBetas[beta] || (includeExtendedCacheTTL && beta == claudeExtendedCacheTTLBeta)
+		if !allowed || seen[beta] {
+			continue
+		}
+		order := claudeFirstPartyBetaCanonicalOrder
+		anchorIdx := canonicalIndex(beta)
+		if anchorIdx < 0 {
+			order = baseline
+			anchorIdx = i
+		}
+		insertAt := len(parts)
+		placed := false
+		for j := anchorIdx - 1; j >= 0; j-- {
+			if pos := indexInParts(order[j]); pos >= 0 {
+				insertAt = pos + 1
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			for j := anchorIdx + 1; j < len(order); j++ {
+				if pos := indexInParts(order[j]); pos >= 0 {
+					insertAt = pos
+					break
+				}
+			}
+		}
+		parts = slices.Insert(parts, insertAt, beta)
+		seen[beta] = true
+	}
+	return strings.Join(parts, ",")
+}
+
+// withClaudeBetaInCanonicalOrder inserts beta at its canonical first-party
+// position when known, or appends it at the end for unknown caller betas.
+func withClaudeBetaInCanonicalOrder(existingBetas, beta string) string {
+	beta = strings.TrimSpace(beta)
+	if beta == "" {
+		return existingBetas
+	}
+	parts := make([]string, 0, 20)
+	for _, part := range strings.Split(existingBetas, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			if part == beta {
+				return existingBetas
+			}
+			parts = append(parts, part)
+		}
+	}
+	canonicalIdx := -1
+	for idx, known := range claudeFirstPartyBetaCanonicalOrder {
+		if known == beta {
+			canonicalIdx = idx
+			break
+		}
+	}
+	if canonicalIdx < 0 {
+		parts = append(parts, beta)
+		return strings.Join(parts, ",")
+	}
+	indexInParts := func(target string) int {
+		for idx, existing := range parts {
+			if existing == target {
+				return idx
+			}
+		}
+		return -1
+	}
+	insertAt := len(parts)
+	placed := false
+	for j := canonicalIdx - 1; j >= 0; j-- {
+		if pos := indexInParts(claudeFirstPartyBetaCanonicalOrder[j]); pos >= 0 {
+			insertAt = pos + 1
+			placed = true
+			break
+		}
+	}
+	if !placed {
+		for j := canonicalIdx + 1; j < len(claudeFirstPartyBetaCanonicalOrder); j++ {
+			if pos := indexInParts(claudeFirstPartyBetaCanonicalOrder[j]); pos >= 0 {
+				insertAt = pos
+				break
+			}
+		}
+	}
+	parts = slices.Insert(parts, insertAt, beta)
+	return strings.Join(parts, ",")
+}
+
 func withoutClaudeBeta(betas, removeBeta string) string {
 	parts := strings.Split(betas, ",")
 	res := make([]string, 0, len(parts))
@@ -784,6 +946,31 @@ func withClaudeBetaAppended(betas, beta string) string {
 		return beta
 	}
 	return betas + "," + beta
+}
+
+// claudeBetasAlreadyHasCanonical reports whether betas is already a trimmed,
+// deduplicated comma-separated list containing target, in which case
+// withClaudeExtendedCacheTTLBeta(betas) returns betas unchanged.
+func claudeBetasAlreadyHasCanonical(betas, target string) bool {
+	if betas == "" || target == "" || !strings.Contains(betas, target) {
+		return false
+	}
+	parts := strings.Split(betas, ",")
+	seen := make(map[string]struct{}, len(parts))
+	found := false
+	for _, part := range parts {
+		if part == "" || strings.TrimSpace(part) != part {
+			return false
+		}
+		if _, dup := seen[part]; dup {
+			return false
+		}
+		seen[part] = struct{}{}
+		if part == target {
+			found = true
+		}
+	}
+	return found
 }
 
 func withClaudeExtendedCacheTTLBeta(betas string) string {
@@ -1042,162 +1229,12 @@ func normalizeClaudeSamplingForUpstream(body []byte, nativeOwned bool) []byte {
 	return body
 }
 
-type compositeReadCloser struct {
-	io.Reader
-	closers []func() error
-}
-
-func (c *compositeReadCloser) Close() error {
-	var firstErr error
-	for i := range c.closers {
-		if c.closers[i] == nil {
-			continue
-		}
-		if err := c.closers[i](); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-// peekableBody wraps a bufio.Reader around the original ReadCloser so that
-// magic bytes can be inspected without consuming them from the stream.
-type peekableBody struct {
-	*bufio.Reader
-	closer io.Closer
-}
-
-func (p *peekableBody) Close() error {
-	return p.closer.Close()
-}
-
 func claudeResponseContentEncoding(header http.Header) string {
 	return strings.Join(header.Values("Content-Encoding"), ",")
 }
 
 func decodeResponseBody(body io.ReadCloser, contentEncoding string) (io.ReadCloser, error) {
-	if body == nil {
-		return nil, fmt.Errorf("response body is nil")
-	}
-	if contentEncoding == "" {
-		// No Content-Encoding header.  Attempt best-effort magic-byte detection to
-		// handle misbehaving upstreams that compress without setting the header.
-		// Only gzip (1f 8b) and zstd (28 b5 2f fd) have reliable magic sequences;
-		// br and deflate have none and are left as-is.
-		// The bufio wrapper preserves unread bytes so callers always see the full
-		// stream regardless of whether decompression was applied.
-		pb := &peekableBody{Reader: bufio.NewReader(body), closer: body}
-		magic, peekErr := pb.Peek(4)
-		if peekErr == nil || (peekErr == io.EOF && len(magic) >= 2) {
-			switch {
-			case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
-				gzipReader, gzErr := gzip.NewReader(pb)
-				if gzErr != nil {
-					_ = pb.Close()
-					return nil, fmt.Errorf("magic-byte gzip: failed to create reader: %w", gzErr)
-				}
-				return &compositeReadCloser{
-					Reader: gzipReader,
-					closers: []func() error{
-						gzipReader.Close,
-						pb.Close,
-					},
-				}, nil
-			case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
-				decoder, zdErr := zstd.NewReader(pb)
-				if zdErr != nil {
-					_ = pb.Close()
-					return nil, fmt.Errorf("magic-byte zstd: failed to create reader: %w", zdErr)
-				}
-				return &compositeReadCloser{
-					Reader: decoder,
-					closers: []func() error{
-						func() error { decoder.Close(); return nil },
-						pb.Close,
-					},
-				}, nil
-			}
-		}
-		return pb, nil
-	}
-	encodings := strings.Split(contentEncoding, ",")
-	reader := io.Reader(body)
-	decoderClosers := make([]func() error, 0, len(encodings))
-	cleanup := func() {
-		for i := len(decoderClosers) - 1; i >= 0; i-- {
-			_ = decoderClosers[i]()
-		}
-		_ = body.Close()
-	}
-	for index := len(encodings) - 1; index >= 0; index-- {
-		encoding := strings.TrimSpace(strings.ToLower(encodings[index]))
-		switch encoding {
-		case "", "identity":
-			continue
-		case "gzip":
-			gzipReader, errGzip := gzip.NewReader(reader)
-			if errGzip != nil {
-				cleanup()
-				return nil, fmt.Errorf("failed to create gzip reader: %w", errGzip)
-			}
-			reader = gzipReader
-			decoderClosers = append(decoderClosers, gzipReader.Close)
-		case "deflate":
-			deflateReader, errDeflate := newClaudeDeflateReader(reader)
-			if errDeflate != nil {
-				cleanup()
-				return nil, errDeflate
-			}
-			reader = deflateReader
-			decoderClosers = append(decoderClosers, deflateReader.Close)
-		case "br":
-			reader = brotli.NewReader(reader)
-		case "zstd":
-			decoder, errZstd := zstd.NewReader(reader)
-			if errZstd != nil {
-				cleanup()
-				return nil, fmt.Errorf("failed to create zstd reader: %w", errZstd)
-			}
-			reader = decoder
-			decoderClosers = append(decoderClosers, func() error {
-				decoder.Close()
-				return nil
-			})
-		default:
-			cleanup()
-			return nil, fmt.Errorf("unsupported content encoding %q", encoding)
-		}
-	}
-	if len(decoderClosers) == 0 && reader == body {
-		return body, nil
-	}
-	closers := make([]func() error, 0, len(decoderClosers)+1)
-	for index := len(decoderClosers) - 1; index >= 0; index-- {
-		closers = append(closers, decoderClosers[index])
-	}
-	closers = append(closers, body.Close)
-	return &compositeReadCloser{Reader: reader, closers: closers}, nil
-}
-
-func newClaudeDeflateReader(reader io.Reader) (io.ReadCloser, error) {
-	buffered := bufio.NewReader(reader)
-	header, errPeek := buffered.Peek(2)
-	if errPeek == nil && isZlibHeader(header) {
-		zlibReader, errZlib := zlib.NewReader(buffered)
-		if errZlib != nil {
-			return nil, fmt.Errorf("failed to create zlib deflate reader: %w", errZlib)
-		}
-		return zlibReader, nil
-	}
-	return flate.NewReader(buffered), nil
-}
-
-func isZlibHeader(header []byte) bool {
-	if len(header) < 2 {
-		return false
-	}
-	cmf, flg := header[0], header[1]
-	return cmf&0x0f == 8 && cmf>>4 <= 7 && (uint16(cmf)<<8|uint16(flg))%31 == 0
+	return helps.DecodeResponseBodyWithEncoding(body, contentEncoding)
 }
 
 // claudeCredentialUsesOAuth classifies the selected upstream credential. It is the
@@ -1230,7 +1267,7 @@ func copyClaudeCallerFingerprintHeaders(dst, src http.Header, confirmedClaudeCod
 			lowerName != "x-anthropic-additional-protection" {
 			continue
 		}
-		if !confirmedClaudeCode && (strings.HasPrefix(lowerName, "x-claude-code-") || strings.HasPrefix(lowerName, "x-claude-remote-")) {
+		if !confirmedClaudeCode && (lowerName == "x-claude-1p-request-class" || strings.HasPrefix(lowerName, "x-claude-code-") || strings.HasPrefix(lowerName, "x-claude-remote-")) {
 			continue
 		}
 		if uncloak {
@@ -1240,6 +1277,7 @@ func copyClaudeCallerFingerprintHeaders(dst, src http.Header, confirmedClaudeCod
 				lowerName == "x-anthropic-additional-protection" ||
 				lowerName == "anthropic-dangerous-direct-browser-access" ||
 				strings.HasPrefix(lowerName, "x-stainless-") ||
+				lowerName == "x-claude-1p-request-class" ||
 				strings.HasPrefix(lowerName, "x-claude-code-") ||
 				strings.HasPrefix(lowerName, "x-claude-remote-") {
 				continue
@@ -1305,7 +1343,7 @@ func applyClaudeHeadersWithNativeProfile(
 	credentialUsesBearer := claudeCredentialUsesOAuth(auth, apiKey)
 	useAPIKey := !credentialUsesBearer
 	fp := resolveClaudeFingerprintPolicy(cfg, auth, apiKey)
-	wirePolicy, _ := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
+	wirePolicy, cloakSettings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
 	if wirePolicy.Uncloak {
 		confirmedClaudeCode = false
 		helperProfile = false
@@ -1339,6 +1377,8 @@ func applyClaudeHeadersWithNativeProfile(
 
 	incomingBetas := strings.TrimSpace(strings.Join(helps.HeaderValuesCaseInsensitive(incomingHeaders, "Anthropic-Beta"), ","))
 	countTokens := r.URL != nil && strings.HasSuffix(r.URL.Path, "/count_tokens")
+	summary := helps.ParseClaudeRequestBodySummary(body)
+	preserveThreadCapabilities := !countTokens && (incomingBetas != "" || len(extraBetas) > 0) && summary.HasThreadObject()
 	if !confirmedClaudeCode && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak {
 		det := helps.DetectClaudeCodeRequest(incomingHeaders, body, countTokens, cfg)
 		if det.ConfirmedShape {
@@ -1347,38 +1387,47 @@ func applyClaudeHeadersWithNativeProfile(
 		}
 	}
 	requestedMap := claudeRequestedBetas(incomingBetas, extraBetas)
-	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body)
+	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || summary.HasAdvisorTool()
 
 	baseBetas := incomingBetas
-	if !preserveCallerFingerprint {
-		baseBetas = claudeCodeCLIBetas(body, requestedMap, useOAuthBetas)
+	if !preserveCallerFingerprint && !(confirmedClaudeCode && incomingBetas != "") {
 		if countTokens {
 			baseBetas = claudeCountTokensBetasForCredential(useOAuthBetas)
 			if advisorNeeded {
 				baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 			}
+		} else {
+			baseBetas = claudeCodeCLIBetasForEntrypointFromSummary(&summary, requestedMap, useOAuthBetas, "cli")
 		}
 	}
+	passthroughMergedFirstParty := false
 	if confirmedClaudeCode && incomingBetas != "" {
 		baseBetas = incomingBetas
 		if advisorNeeded {
 			baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 		}
+		willMergePassthroughFirstParty := isAnthropicBase && !countTokens && !helperProfile && !wirePolicy.Uncloak && !wirePolicy.ExplicitNever && !summary.IsProbeOrHelper() && (applyCLIFingerprint || useOAuthBetas)
 		// Measured Haiku helper requests already carry their own cache-ttl beta
-		// choice (omitting extended-cache-ttl on 2.1.220/2.1.280/2.1.321 probes/title
+		// choice (omitting extended-cache-ttl on 2.1.220/2.1.280/2.1.351 probes/title
 		// helpers), while helpers arriving via ANTHROPIC_BASE_URL still need
 		// oauth-2025-04-20 when CPA authenticates upstream with OAuth.
 		// Native Claude Code subagents and probes also omit extended-cache-ttl.
+		includeExtendedCacheTTL := false
 		if useOAuthBetas {
 			if countTokens {
 				baseBetas = withClaudeCountTokensOAuthBeta(baseBetas)
 			} else {
-				isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
-				isProbe := helps.IsClaudeProbeOrHelperRequest(body)
-				subagent1h := isSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
-				includeExtendedCacheTTL := !helperProfile && (!isSubagent || subagent1h) && !isProbe
-				baseBetas = withClaudeOAuthCredentialBetas(baseBetas, includeExtendedCacheTTL)
+				isSubagent := summary.IsSubagent(incomingHeaders)
+				isProbe := summary.IsProbeOrHelper()
+				subagent1h := isSubagent && summary.SubagentRequests1h(incomingHeaders)
+				includeExtendedCacheTTL = !helperProfile && (!isSubagent || subagent1h) && !isProbe
+				baseBetas = withClaudeOAuthCredentialBetas(baseBetas, includeExtendedCacheTTL && !willMergePassthroughFirstParty)
 			}
+		}
+		if willMergePassthroughFirstParty {
+			passthroughBaseline := claudePassthroughFirstPartyBaselineFromSummary(&summary, requestedMap, useOAuthBetas)
+			baseBetas = mergeClaudePassthroughFirstPartyBetas(baseBetas, passthroughBaseline, includeExtendedCacheTTL)
+			passthroughMergedFirstParty = true
 		}
 	} else if preserveCallerFingerprint && useOAuthBetas {
 		if countTokens {
@@ -1390,7 +1439,8 @@ func applyClaudeHeadersWithNativeProfile(
 	if preserveCallerFingerprint && advisorNeeded {
 		baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 	}
-	if !claudeRequestSupportsEffort(body, nil) {
+	supportsEffort := claudeRequestSupportsEffortFromSummary(&summary)
+	if !supportsEffort && !preserveThreadCapabilities {
 		baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 	}
 	existingSet := make(map[string]bool)
@@ -1414,7 +1464,7 @@ func applyClaudeHeadersWithNativeProfile(
 	if preserveCallerFingerprint {
 		// Caller-owned mode preserves both header and body-lifted betas verbatim.
 		// The explicit speed=fast request still needs its protocol beta.
-		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "speed").String()), "fast") {
+		if speed, okSpeed := summary.Speed(); okSpeed && strings.EqualFold(strings.TrimSpace(speed), "fast") {
 			appendBeta(claudeFastModeBeta)
 		}
 		for _, beta := range extraBetas {
@@ -1447,63 +1497,106 @@ func applyClaudeHeadersWithNativeProfile(
 			}
 		}
 	}
-	applyBetaHeader := func() {
-		if wirePolicy.Uncloak {
-			baseBetas = withoutClaudeBeta(baseBetas, claudeCodeBeta)
-			baseBetas = withoutClaudeBeta(baseBetas, claudeOAuthBeta)
-			baseBetas = withoutClaudeBeta(baseBetas, claudeRedactThinkingBeta)
-			baseBetas = withoutClaudeBeta(baseBetas, claudeAFKModeBeta)
-			if !gjson.GetBytes(body, "diagnostics").Exists() {
-				baseBetas = withoutClaudeBeta(baseBetas, claudeCacheDiagnosisBeta)
+	omitProxyExtendedCacheTTL := wirePolicy.Cloak && !confirmedClaudeCode &&
+		(cloakSettings.cacheTTL == config.ClaudeCloakCacheTTL5m ||
+			isExplicitPromptCacheModeContext(r.Context()) ||
+			isClaudeBodyCacheFinalizedContext(r.Context()) ||
+			summary.HasValidCacheControl()) &&
+		!summary.Has1hTTL()
+	isNewThread := strings.TrimSpace(summary.ThreadPreviousMessageID()) == ""
+	omitNewThreadProxyExtendedCacheTTL := preserveThreadCapabilities && isNewThread && omitProxyExtendedCacheTTL && !requestedMap[claudeExtendedCacheTTLBeta]
+	// A Thread declares capabilities for all turns, not just its first body.
+	// Preserve them before binding the final emitted profile to its response ID.
+	if preserveThreadCapabilities {
+		var threadCapabilities string
+		if passthroughMergedFirstParty {
+			threadCapabilities = baseBetas
+			for _, beta := range extraBetas {
+				threadCapabilities = withClaudeBetaInCanonicalOrder(threadCapabilities, beta)
 			}
-			if !gjson.GetBytes(body, "fallback_credit_token").Exists() {
-				baseBetas = withoutClaudeBeta(baseBetas, claudeFallbackCreditBeta)
+			if advisorNeeded {
+				threadCapabilities = withClaudeAdvisorToolBeta(threadCapabilities)
 			}
-			if !helps.ClaudePayloadHas1hTTL(body) {
-				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
+		} else {
+			threadCapabilities = incomingBetas
+			if useOAuthBetas {
+				threadCapabilities = withClaudeOAuthCredentialBetas(threadCapabilities, !wirePolicy.Uncloak && !omitNewThreadProxyExtendedCacheTTL)
+			}
+			for _, beta := range extraBetas {
+				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
+			}
+			for _, beta := range strings.Split(baseBetas, ",") {
+				if omitNewThreadProxyExtendedCacheTTL && strings.TrimSpace(beta) == claudeExtendedCacheTTLBeta {
+					continue
+				}
+				threadCapabilities = withClaudeBetaAppended(threadCapabilities, beta)
+			}
+			if advisorNeeded {
+				threadCapabilities = withClaudeAdvisorToolBeta(threadCapabilities)
 			}
 		}
+		baseBetas = threadCapabilities
+	}
+	if wirePolicy.Uncloak {
+		baseBetas = withoutClaudeBeta(baseBetas, claudeCodeBeta)
+		baseBetas = withoutClaudeBeta(baseBetas, claudeOAuthBeta)
+		baseBetas = withoutClaudeBeta(baseBetas, claudeRedactThinkingBeta)
+		baseBetas = withoutClaudeBeta(baseBetas, claudeAFKModeBeta)
+		if !summary.HasDiagnostics() {
+			baseBetas = withoutClaudeBeta(baseBetas, claudeCacheDiagnosisBeta)
+		}
+		if !summary.HasFallbackCreditToken() {
+			baseBetas = withoutClaudeBeta(baseBetas, claudeFallbackCreditBeta)
+		}
+		if !summary.Has1hTTL() {
+			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
+		}
+	}
+	reqProbeOrHelper := summary.IsProbeOrHelper()
+	if !preserveThreadCapabilities {
 		// Enforce strict native Claude Code 2.1.321 model & turn beta gating:
-		if !claudeRequestSupportsEffort(body, nil) {
+		if !supportsEffort {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 		}
-		reqProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 		if reqProbeOrHelper && !helperProfile {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		reqThinkingType := gjson.GetBytes(body, "thinking.type").String()
-		if reqThinkingType == "disabled" {
+		if summary.ThinkingType() == "disabled" {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 		}
-		if helps.IsClaudeSubagentRequest(incomingHeaders, body) && !helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
+		if summary.IsSubagent(incomingHeaders) && !summary.SubagentRequests1h(incomingHeaders) {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		if !reqProbeOrHelper && !countTokens && helps.ClaudePayloadHas1hTTL(body) {
-			baseBetas = withClaudeExtendedCacheTTLBeta(baseBetas)
+		if omitProxyExtendedCacheTTL {
+			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		reqModel := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
-		if isClaudeHaikuModel(reqModel) && !gjson.GetBytes(body, "fallbacks").Exists() && !helperProfile {
+		reqModel := strings.ToLower(strings.TrimSpace(summary.Model()))
+		if isClaudeHaikuModel(reqModel) && !summary.HasFallbacks() && !helperProfile {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
 		}
-		// A body carrying thinking.block_binding is rejected upstream unless
-		// the binding-controls beta travels with it, in every fingerprint
-		// mode (cloaked, caller-owned, and confirmed passthrough alike).
-		if gjson.GetBytes(body, "thinking.block_binding").Exists() {
-			baseBetas = withClaudeBetaAppended(baseBetas, claudeThinkingBindingBeta)
-		}
-		// Operator overrides get the last word over the derived and caller betas:
-		// strip filters without re-sorting, append adds missing names at the end.
-		// They only shape the emitted value, so re-applying the header stays stable.
-		emittedBetas := baseBetas
-		for _, beta := range hd.AnthropicBetaStrip {
-			emittedBetas = withoutClaudeBeta(emittedBetas, beta)
-		}
-		for _, beta := range hd.AnthropicBetaAppend {
-			emittedBetas = withClaudeBetaAppended(emittedBetas, beta)
-		}
-
+	}
+	if !reqProbeOrHelper && !countTokens && !claudeBetasAlreadyHasCanonical(baseBetas, claudeExtendedCacheTTLBeta) && summary.Has1hTTL() {
+		baseBetas = withClaudeExtendedCacheTTLBeta(baseBetas)
+	}
+	// A body carrying thinking.block_binding is rejected upstream unless
+	// the binding-controls beta travels with it, in every fingerprint
+	// mode (cloaked, caller-owned, and confirmed passthrough alike).
+	if summary.HasThinkingBlockBinding() {
+		baseBetas = withClaudeBetaAppended(baseBetas, claudeThinkingBindingBeta)
+	}
+	// Operator overrides get the last word over the derived and caller betas:
+	// strip filters without re-sorting, append adds missing names at the end.
+	// They only shape the emitted value, so re-applying the header stays stable.
+	emittedBetas := baseBetas
+	for _, beta := range hd.AnthropicBetaStrip {
+		emittedBetas = withoutClaudeBeta(emittedBetas, beta)
+	}
+	for _, beta := range hd.AnthropicBetaAppend {
+		emittedBetas = withClaudeBetaAppended(emittedBetas, beta)
+	}
+	applyBetaHeader := func() {
 		if strings.TrimSpace(emittedBetas) == "" {
 			r.Header.Del("Anthropic-Beta")
 			return
@@ -1551,6 +1644,9 @@ func applyClaudeHeadersWithNativeProfile(
 			attrs = auth.Attributes
 		}
 		util.ApplyCustomHeadersFromAttrs(r, attrs, incomingHeaders)
+		if outboundVersion, okOutboundVersion := helps.ParseClaudeCodeVersion(r.Header.Get("User-Agent")); !okOutboundVersion || outboundVersion < 345 {
+			r.Header.Del("X-Claude-1P-Request-Class")
+		}
 		// Scope the custom-header escape hatch exactly like the CLI path below, which
 		// claws overrides back on api.anthropic.com (an operator Anthropic-Beta reaches
 		// a first-party API that rejects unknown values) and on any streaming request
@@ -1642,7 +1738,10 @@ func applyClaudeHeadersWithNativeProfile(
 	// confirmed native client; an unconfirmed caller must not spoof its class.
 	if confirmedClaudeCode {
 		for _, hdr := range []string{
+			"X-Claude-1P-Request-Class",
 			"X-Claude-Code-Request-Class",
+			"X-Claude-Code-Prompt-Id",
+			"X-Claude-Code-Sandy-Plover",
 			"X-Claude-Code-Agent-Type",
 			"X-Claude-Code-Prev-Tool-Durations",
 			"X-Claude-Code-Compaction",
@@ -1651,6 +1750,31 @@ func applyClaudeHeadersWithNativeProfile(
 			if val := helps.HeaderValueCaseInsensitive(incomingHeaders, hdr); val != "" {
 				r.Header.Set(hdr, val)
 			}
+		}
+	}
+	// Complete first-party Claude Code request headers when sending /v1/messages
+	// upstream to api.anthropic.com under a CLI fingerprint (both cloaked and
+	// passthrough). Real Claude Code omits these when ANTHROPIC_BASE_URL points
+	// to a proxy. Unconfirmed caller values are never forwarded; CPA sets
+	// authoritative defaults instead.
+	if isAnthropicBase && !countTokens && !helperProfile && !wirePolicy.Uncloak && !wirePolicy.ExplicitNever && !summary.IsProbeOrHelper() {
+		isSubagent := summary.IsSubagent(incomingHeaders)
+		if !isSubagent {
+			if r.Header.Get("X-Claude-1P-Request-Class") == "" {
+				r.Header.Set("X-Claude-1P-Request-Class", "main")
+			}
+			if r.Header.Get("X-Claude-Code-Request-Class") == "" {
+				r.Header.Set("X-Claude-Code-Request-Class", "main")
+			}
+		}
+		_, billingPromptID := summary.ExtractBillingTags()
+		if billingPromptID != "" {
+			r.Header.Set("X-Claude-Code-Prompt-Id", billingPromptID)
+		} else if r.Header.Get("X-Claude-Code-Prompt-Id") == "" {
+			r.Header.Set("X-Claude-Code-Prompt-Id", uuid.NewString())
+		}
+		if r.Header.Get("X-Claude-Code-Sandy-Plover") == "" {
+			r.Header.Set("X-Claude-Code-Sandy-Plover", "[]")
 		}
 	}
 	// Per-request UUID, matches Claude Code's x-client-request-id for first-party API.
@@ -1717,6 +1841,9 @@ func applyClaudeHeadersWithNativeProfile(
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(r, attrs, incomingHeaders)
+	if outboundVersion, okOutboundVersion := helps.ParseClaudeCodeVersion(r.Header.Get("User-Agent")); !okOutboundVersion || outboundVersion < 345 {
+		r.Header.Del("X-Claude-1P-Request-Class")
+	}
 	// Custom credential headers are a configuration escape hatch for third-party
 	// gateways, so they keep the last word there. On api.anthropic.com they must
 	// not rewrite the reconstructed identity: an overridden Anthropic-Beta yields a
@@ -1735,12 +1862,26 @@ func applyClaudeHeadersWithNativeProfile(
 }
 
 // doClaudeUpstreamRequest is the single send boundary for every Claude upstream
-// call. Folding the wire-casing pass in here makes it structurally impossible
-// for one of the three request paths to drift away from the others, which is
-// exactly how the streaming and non-streaming beta sets diverged before.
-func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+// call. Folding the wire-casing and optional gzip compression passes in here
+// makes it structurally impossible for one of the three request paths to drift
+// away from the others, which is exactly how the streaming and non-streaming
+// beta sets diverged before.
+func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
+	if compressedReq == nil {
+		return client.Do(req)
+	}
+	resp, errDo := client.Do(compressedReq)
+	if errDo != nil || !helps.ClaudeRejectedRequestEncoding(resp) {
+		return resp, errDo
+	}
+	if resp != nil && resp.Body != nil {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("claude executor: close rejected compressed response body error: %v", errClose)
+		}
+	}
 	return client.Do(req)
 }
 
@@ -1748,11 +1889,15 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Resp
 // Claude Code 2.1.220 puts on the wire. Only the names that differ are listed;
 // the other twelve already survive canonicalisation unchanged.
 var claudeWireHeaderCasing = map[string]string{
-	"X-Stainless-Os":      "X-Stainless-OS",
-	"Anthropic-Beta":      "anthropic-beta",
-	"Anthropic-Version":   "anthropic-version",
-	"X-App":               "x-app",
-	"X-Client-Request-Id": "x-client-request-id",
+	"X-Stainless-Os":              "X-Stainless-OS",
+	"Anthropic-Beta":              "anthropic-beta",
+	"Anthropic-Version":           "anthropic-version",
+	"X-App":                       "x-app",
+	"X-Claude-1p-Request-Class":   "x-claude-1p-request-class",
+	"X-Claude-Code-Prompt-Id":     "x-claude-code-prompt-id",
+	"X-Claude-Code-Request-Class": "x-claude-code-request-class",
+	"X-Claude-Code-Sandy-Plover":  "x-claude-code-sandy-plover",
+	"X-Client-Request-Id":         "x-client-request-id",
 
 	"Anthropic-Dangerous-Direct-Browser-Access": "anthropic-dangerous-direct-browser-access",
 }

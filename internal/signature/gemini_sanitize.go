@@ -1,8 +1,10 @@
 package signature
 
 import (
+	"context"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -31,6 +33,12 @@ func GeminiReplaySignatureOrBypass(rawSignature string, blockKind SignatureBlock
 // matching native Gemini parallel-call history. functionResponse parts never carry
 // signatures.
 func SanitizeGeminiRequestThoughtSignatures(payload []byte, contentsPath string) []byte {
+	return SanitizeGeminiRequestThoughtSignaturesContext(context.Background(), payload, contentsPath)
+}
+
+// SanitizeGeminiRequestThoughtSignaturesContext applies Gemini replay policy to a
+// Gemini-shaped request while tagging debug logs with the request ID from ctx.
+func SanitizeGeminiRequestThoughtSignaturesContext(ctx context.Context, payload []byte, contentsPath string) []byte {
 	contentsPath = strings.TrimSpace(contentsPath)
 	if contentsPath == "" {
 		contentsPath = "contents"
@@ -179,7 +187,11 @@ func SanitizeGeminiRequestThoughtSignatures(payload []byte, contentsPath string)
 		if count > 1 {
 			noun = "thoughtSignatures"
 		}
-		log.Debugf("gemini request: sanitized %d %s action=%s part=%s sig_type=%s path=%s reason=%q",
+		logger := log.NewEntry(log.StandardLogger())
+		if reqID := logging.GetRequestID(ctx); reqID != "" {
+			logger = logger.WithField("request_id", reqID)
+		}
+		logger.Debugf("gemini request: sanitized %d %s action=%s part=%s sig_type=%s path=%s reason=%q",
 			count,
 			noun,
 			sanitizeActionName(key.action),

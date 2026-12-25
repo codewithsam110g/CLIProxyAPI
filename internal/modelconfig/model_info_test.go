@@ -23,7 +23,7 @@ func TestResolveModelInfoUsesSuffixFreeStaticCapabilities(t *testing.T) {
 }
 
 func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
-	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}}
+	support := &registry.ThinkingSupport{Levels: []string{" XHIGH ", "xhigh", " High "}, Modes: []string{" Persistent ", "persistent"}}
 	info := ResolveModelInfo("custom-model", "codex", support)
 	if info == nil || info.Thinking == nil {
 		t.Fatalf("ResolveModelInfo() = %+v, want explicit thinking support", info)
@@ -32,6 +32,10 @@ func TestResolveModelInfoExplicitThinkingOverridesAndClones(t *testing.T) {
 		t.Fatalf("normalized levels = %v, want [xhigh high]", got)
 	}
 	support.Levels[0] = "low"
+	support.Modes[0] = "ultra"
+	if got := info.Thinking.Modes; len(got) != 1 || got[0] != "persistent" {
+		t.Fatalf("normalized modes = %v, want [persistent]", got)
+	}
 	if info.Thinking.Levels[0] != "xhigh" {
 		t.Fatal("resolved thinking support shares mutable config storage")
 	}
@@ -96,5 +100,31 @@ func TestResolveModelInfoUnknownModelKeepsMissingCapability(t *testing.T) {
 	}
 	if info.UserDefined {
 		t.Fatal("unknown configured model must use its exact bound capability")
+	}
+}
+
+func TestResolveModelInfoPrefixedClaudeFallsBackToClaudeCatalog(t *testing.T) {
+	info := ResolveModelInfo("anthropic/claude-opus-5-6", "claude", nil)
+	if info == nil || info.Thinking == nil {
+		t.Fatalf("ResolveModelInfo(anthropic/claude-opus-5-6) Thinking = nil, want catalog capability; info=%+v", info)
+	}
+	if info.ID != "anthropic/claude-opus-5-6" {
+		t.Fatalf("ID = %q, want anthropic/claude-opus-5-6", info.ID)
+	}
+	if info.Thinking.ZeroAllowed {
+		t.Fatalf("ZeroAllowed = true, want false")
+	}
+	if !info.Thinking.DynamicAllowed {
+		t.Fatalf("DynamicAllowed = false, want true")
+	}
+
+	sonnet := ResolveModelInfo("anthropic/claude-sonnet-5-5-20260929[1m]", "claude", nil)
+	if sonnet == nil || sonnet.Thinking == nil {
+		t.Fatalf("ResolveModelInfo(anthropic/claude-sonnet-5-5-20260929[1m]) Thinking = nil, want catalog capability")
+	}
+
+	otherType := ResolveModelInfo("anthropic/claude-opus-5-6", "openai", nil)
+	if otherType.Thinking != nil {
+		t.Fatalf("non-claude modelType unexpectedly inherited Claude catalog capability: %+v", otherType.Thinking)
 	}
 }

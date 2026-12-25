@@ -76,6 +76,7 @@ func (cfg *Config) SanitizeClaudeHeaderDefaults() {
 	}
 	cfg.ClaudeHeaderDefaults.ClientRequestID = mode
 	cfg.ClaudeHeaderDefaults.UserAgent = strings.TrimSpace(cfg.ClaudeHeaderDefaults.UserAgent)
+	cfg.ClaudeHeaderDefaults.MinNativeVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.MinNativeVersion)
 	cfg.ClaudeHeaderDefaults.PackageVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.PackageVersion)
 	cfg.ClaudeHeaderDefaults.RuntimeVersion = strings.TrimSpace(cfg.ClaudeHeaderDefaults.RuntimeVersion)
 	cfg.ClaudeHeaderDefaults.OS = strings.TrimSpace(cfg.ClaudeHeaderDefaults.OS)
@@ -384,6 +385,11 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 		return nil
 	}
 	cloak.Mode = strings.TrimSpace(cloak.Mode)
+	if normalized, ok := NormalizeClaudeCloakCacheTTL(cloak.CacheTTL); ok {
+		cloak.CacheTTL = normalized
+	} else {
+		cloak.CacheTTL = strings.TrimSpace(cloak.CacheTTL)
+	}
 	if len(cloak.SensitiveWords) > 0 {
 		normalizedWords := make([]string, 0, len(cloak.SensitiveWords))
 		for _, w := range cloak.SensitiveWords {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -151,40 +152,69 @@ func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyau
 }
 
 func (e *AntigravityExecutor) refreshTokenSingleFlight(ctx context.Context, auth *cliproxyauth.Auth, refreshToken string) (*antigravityTokenRefreshData, error) {
+	var authMetadata map[string]any
+	if auth != nil {
+		authMetadata = auth.Metadata
+	}
+	clientID, clientSecret := antigravity.OAuthClientCredentials(authMetadata)
 	form := url.Values{}
-	form.Set("client_id", antigravityClientID)
-	form.Set("client_secret", antigravityClientSecret)
+	form.Set("client_id", clientID)
+	form.Set("client_secret", clientSecret)
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
-
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
-	if errReq != nil {
-		return nil, errReq
+	if scope := antigravity.UnifiedRefreshScopeForMetadata(authMetadata); scope != "" {
+		form.Set("scope", scope)
 	}
-	httpReq.Header.Set("Host", "oauth2.googleapis.com")
-	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	// Real Antigravity uses Go's default User-Agent for OAuth token refresh
-	httpReq.Header.Set("User-Agent", "Go-http-client/2.0")
 
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "oauth_refresh").Do(httpReq)
+	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "oauth_refresh")
+	doRefresh := func(values url.Values) (int, []byte, error) {
+		httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(values.Encode()))
+		if errReq != nil {
+			return 0, nil, errReq
+		}
+		httpReq.Header.Set("Host", "oauth2.googleapis.com")
+		httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		// Real Antigravity uses Go's default User-Agent for OAuth token refresh
+		httpReq.Header.Set("User-Agent", "Go-http-client/2.0")
+		httpResp, errDo := tracedClient.Do(httpReq)
+		if errDo != nil {
+			return 0, nil, errDo
+		}
+		defer func() {
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("antigravity executor: close response body error: %v", errClose)
+			}
+		}()
+		body, errRead := io.ReadAll(httpResp.Body)
+		if errRead != nil {
+			return 0, nil, errRead
+		}
+		return httpResp.StatusCode, body, nil
+	}
+
+	statusCode, bodyBytes, errDo := doRefresh(form)
 	if errDo != nil {
 		return nil, errDo
 	}
-	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity executor: close response body error: %v", errClose)
+	if (statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices) &&
+		antigravity.IsUnifiedOAuthMetadata(authMetadata) &&
+		antigravity.HasAICodeScope(form.Get("scope")) &&
+		antigravity.IsUnifiedOAuthScopeRefusal(statusCode, bodyBytes) {
+		fallbackForm := url.Values{}
+		for k, v := range form {
+			fallbackForm[k] = append([]string(nil), v...)
 		}
-	}()
-
-	bodyBytes, errRead := io.ReadAll(httpResp.Body)
-	if errRead != nil {
-		return nil, errRead
+		fallbackForm.Set("scope", strings.Join(antigravity.UnifiedBusinessScopes, " "))
+		statusCode, bodyBytes, errDo = doRefresh(fallbackForm)
+		if errDo != nil {
+			return nil, errDo
+		}
 	}
 
-	if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
-		sErr := statusErr{code: httpResp.StatusCode, msg: string(bodyBytes)}
-		if httpResp.StatusCode == http.StatusTooManyRequests {
+	if statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices {
+		sErr := statusErr{code: statusCode, msg: string(bodyBytes)}
+		if statusCode == http.StatusTooManyRequests {
 			if retryAfter, parseErr := helps.ParseRetryDelay(bodyBytes); parseErr == nil && retryAfter != nil {
 				sErr.retryAfter = retryAfter
 			}
@@ -241,7 +271,7 @@ func (e *AntigravityExecutor) fetchAntigravityProjectID(ctx context.Context, aut
 	defer cancelAcquisition()
 	httpClient := newAntigravityHTTPClient(acquisitionCtx, e.cfg, auth, 0)
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "project_discovery")
-	projectID, errFetch := sdkAuth.FetchAntigravityProjectID(acquisitionCtx, token, tracedClient)
+	projectID, errFetch := sdkAuth.FetchAntigravityProjectIDForMetadata(acquisitionCtx, token, auth.Metadata, tracedClient)
 	if errFetch != nil {
 		return "", errFetch
 	}

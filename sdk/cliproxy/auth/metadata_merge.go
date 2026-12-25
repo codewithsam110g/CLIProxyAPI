@@ -45,6 +45,13 @@ func MergeExistingAuthMetadata(target *Auth, existingMap map[string]any) {
 				continue
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(target.Provider), "antigravity") {
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "scope", "aicode_scope_granted", "oauth_client", "unified", "client_id", "account_track":
+				// These describe the current OAuth grant, not operator policy.
+				continue
+			}
+		}
 		if _, exists := target.Metadata[k]; !exists {
 			target.Metadata[k] = v
 		}
@@ -111,12 +118,14 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 		merged.Disabled = true
 		merged.Status = StatusDisabled
 		merged.Metadata["disabled"] = true
+		preserveClaudeAccountOnHoldMetadata(current, merged)
 	} else {
 		merged.Disabled = false
 		if merged.Status == StatusDisabled {
 			merged.Status = StatusActive
 		}
 		merged.Metadata["disabled"] = false
+		clearClaudeAccountOnHoldMetadata(merged)
 
 		if hasNewConcurrentError {
 			// A new error occurred concurrently (e.g. 503, 429, timeout). Preserve it.
@@ -124,18 +133,22 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			merged.Status = current.Status
 			merged.Unavailable = current.Unavailable
 			merged.StatusMessage = current.StatusMessage
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if current.Quota.Exceeded && current.Quota.Reason == "credential_quota" && current.Quota.NextRecoverAt.After(time.Now()) && !devinQuotaObservationRestored(merged, current, time.Now()) {
 			// Preserve active credential quota
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if current.Unavailable && current.NextRetryAfter.After(time.Now()) {
 			// Preserve active cooldown
 			merged.Unavailable = current.Unavailable
 			merged.Status = current.Status
 			merged.StatusMessage = current.StatusMessage
+			preserveClaudeAccountOnHoldMetadata(current, merged)
 		} else if (updated.Status == StatusActive || updated.Status == "") && (merged.RejectedAccessToken == "" || authAccessToken(merged) != merged.RejectedAccessToken) {
 			// Successful refresh clears previous auth error and restores active
+			clearClaudeAccountOnHoldMetadata(merged)
 			merged.Status = StatusActive
 			merged.Unavailable = false
 			merged.StatusMessage = ""
@@ -181,7 +194,9 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 			changedByUser := !reflect.DeepEqual(baseState, currentState)
 
 			if changedByExecutor && !changedByUser {
-				merged.ModelStates[model] = updState
+				cloned := updState.Clone()
+				preserveModelStateRecoveryWatermarks(cloned, currentState)
+				merged.ModelStates[model] = cloned
 			}
 		}
 		if baseModels != nil {
@@ -198,6 +213,22 @@ func MergeRefreshedAuth(base, current, updated *Auth) *Auth {
 	}
 
 	return merged
+}
+
+// preserveClaudeAccountOnHoldMetadata restores the persisted account_on_hold
+// disabled_reason marker from current into target while disabled or cooling.
+func preserveClaudeAccountOnHoldMetadata(current, target *Auth) {
+	if current == nil || len(current.Metadata) == 0 || target == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(authMetadataString(current, claudeDisabledReasonMetadataKey)), claudeAccountOnHoldDisabledReason) {
+		if target.Metadata == nil {
+			target.Metadata = make(map[string]any)
+		}
+		if val, exists := current.Metadata[claudeDisabledReasonMetadataKey]; exists {
+			target.Metadata[claudeDisabledReasonMetadataKey] = val
+		}
+	}
 }
 
 func mergeAuthContent(base, current, updated *Auth) *Auth {

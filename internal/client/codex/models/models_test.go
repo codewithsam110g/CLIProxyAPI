@@ -108,14 +108,17 @@ func TestCodexClientModelsResponse_InputModalitiesFromRegistry(t *testing.T) {
 		t.Fatal("expected codex entry for mixed-modalities model")
 	}
 	mixedModalities, ok := mixedEntry["input_modalities"].([]any)
-	if !ok || len(mixedModalities) != 2 {
-		t.Fatalf("mixed input_modalities = %#v, want [text image]", mixedEntry["input_modalities"])
+	if !ok || len(mixedModalities) != 3 {
+		t.Fatalf("mixed input_modalities = %#v, want [text image audio]", mixedEntry["input_modalities"])
 	}
 	if got, _ := mixedModalities[0].(string); got != "text" {
 		t.Fatalf("mixed input_modalities[0] = %q, want text", got)
 	}
 	if got, _ := mixedModalities[1].(string); got != "image" {
 		t.Fatalf("mixed input_modalities[1] = %q, want image", got)
+	}
+	if got, _ := mixedModalities[2].(string); got != "audio" {
+		t.Fatalf("mixed input_modalities[2] = %q, want audio", got)
 	}
 	if got, ok := mixedEntry["supports_image_detail_original"].(bool); !ok || !got {
 		t.Fatalf("mixed supports_image_detail_original = %#v, want true", mixedEntry["supports_image_detail_original"])
@@ -1302,8 +1305,8 @@ func TestCodexClientModelsResponse_AudioOnlyModalitiesDoesNotRestoreTemplate(t *
 
 	entry := models[0]
 	mods, okMods := entry["input_modalities"].([]any)
-	if !okMods || len(mods) != 0 {
-		t.Fatalf("audio-only input_modalities = %#v, want empty array []", entry["input_modalities"])
+	if !okMods || len(mods) != 1 || mods[0] != "audio" {
+		t.Fatalf("audio-only input_modalities = %#v, want [audio]", entry["input_modalities"])
 	}
 	if got, _ := entry["supports_image_detail_original"].(bool); got {
 		t.Errorf("supports_image_detail_original must be absent/false for audio-only model")

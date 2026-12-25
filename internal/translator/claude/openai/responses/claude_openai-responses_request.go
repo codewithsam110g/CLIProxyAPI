@@ -837,17 +837,12 @@ func isResponsesSystemLevelRole(role string) bool {
 	}
 }
 
-type topLevelSystemItemsContextKey struct{}
-
 // WithTopLevelSystemItems pins, for one request, whether every system-level
 // input item becomes a top-level system block. The Claude executor sets it
 // before translation; it pins in-place placement only for the cloaked Claude
 // Code wire on models that accept a mid-conversation role=system turn.
 func WithTopLevelSystemItems(ctx context.Context, topLevel bool) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, topLevelSystemItemsContextKey{}, topLevel)
+	return common.WithClaudeTopLevelSystemItems(ctx, topLevel)
 }
 
 // topLevelSystemItemsFor returns the value pinned in ctx. Without a pin every
@@ -858,10 +853,8 @@ func topLevelSystemItemsFor(ctx context.Context, modelName string) bool {
 	if util.IsClaudeLegacySystemReminderModel(modelName) {
 		return true
 	}
-	if ctx != nil {
-		if topLevel, ok := ctx.Value(topLevelSystemItemsContextKey{}).(bool); ok {
-			return topLevel
-		}
+	if topLevel, ok := common.ClaudeTopLevelSystemItemsPinned(ctx); ok {
+		return topLevel
 	}
 	return true
 }

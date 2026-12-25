@@ -1,19 +1,23 @@
 package management
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type authFilesCooldownResponse struct {
@@ -759,5 +763,154 @@ func TestListAuthFiles_SparseModelState_BlockedModelDoesNotMakeAuthUnavailable(t
 	}
 	if file.Status != string(coreauth.StatusActive) {
 		t.Errorf("expected status=%q, got %q", coreauth.StatusActive, file.Status)
+	}
+}
+
+type failingAccountOnHoldManagementExecutor struct {
+	provider string
+	err      error
+}
+
+func (e *failingAccountOnHoldManagementExecutor) Identifier() string { return e.provider }
+func (e *failingAccountOnHoldManagementExecutor) Execute(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, nil
+}
+func (e *failingAccountOnHoldManagementExecutor) ExecuteStream(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (*coreexecutor.StreamResult, error) {
+	return nil, nil
+}
+func (e *failingAccountOnHoldManagementExecutor) Refresh(context.Context, *coreauth.Auth) (*coreauth.Auth, error) {
+	return nil, e.err
+}
+func (e *failingAccountOnHoldManagementExecutor) CountTokens(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
+	return coreexecutor.Response{}, nil
+}
+func (e *failingAccountOnHoldManagementExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestListAuthFiles_V8ClaudeAccountOnHold_Issue8797(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	now := time.Now().UTC()
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	authDir := t.TempDir()
+	cfg := &config.Config{AuthDir: authDir}
+	manager.SetConfig(cfg)
+
+	exec := &failingAccountOnHoldManagementExecutor{
+		provider: "claude",
+		err: fmt.Errorf(
+			`token refresh failed after 3 attempts: token refresh failed with status 400: {"error": "invalid_grant", "error_description": "account_on_hold", "error_uri": "https://claude.ai/restricted?ref=TS-secret"}`,
+		),
+	}
+	manager.RegisterExecutor(exec)
+
+	livePath := filepath.Join(authDir, "claude-live-hold.json")
+	if errWrite := os.WriteFile(livePath, []byte(`{"type":"claude","email":"live@example.com"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	registerAuthForLookupTest(t, manager, &coreauth.Auth{
+		ID:       "claude-live-hold.json",
+		Index:    "idx-claude-live-hold",
+		FileName: "claude-live-hold.json",
+		Provider: "claude",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"type":          "claude",
+			"email":         "live@example.com",
+			"access_token":  "expired-access",
+			"refresh_token": "refresh-live",
+			"expired":       now.Add(-time.Hour).Format(time.RFC3339),
+		},
+		Attributes: map[string]string{"path": livePath, "source": livePath},
+	})
+
+	// Reloaded credential after restart carries disabled=true and disabled_reason=account_on_hold.
+	reloadedPath := filepath.Join(authDir, "claude-reloaded-hold.json")
+	if errWrite := os.WriteFile(reloadedPath, []byte(`{"type":"claude","email":"reloaded@example.com","disabled":true,"disabled_reason":"account_on_hold"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	registerAuthForLookupTest(t, manager, &coreauth.Auth{
+		ID:       "claude-reloaded-hold.json",
+		Index:    "idx-claude-reloaded-hold",
+		FileName: "claude-reloaded-hold.json",
+		Provider: "claude",
+		Status:   coreauth.StatusDisabled,
+		Disabled: true,
+		Metadata: map[string]any{
+			"type":            "claude",
+			"email":           "reloaded@example.com",
+			"disabled":        true,
+			"disabled_reason": "account_on_hold",
+		},
+		Attributes: map[string]string{"path": reloadedPath, "source": reloadedPath},
+	})
+
+	_, _ = manager.ForceRefreshAuth(context.Background(), "claude-live-hold.json")
+
+	h := NewHandlerWithoutConfigFilePath(cfg, manager)
+	queryEntry := func(name string) (map[string]any, string) {
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		ginCtx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/credentials?name="+name, nil)
+		ginCtx.Set(ConfigV8ContextKey, true)
+		h.ListAuthFiles(ginCtx)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status(%s) = %d, want 200: %s", name, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Files []map[string]any `json:"files"`
+		}
+		if errUnmarshal := json.Unmarshal(rec.Body.Bytes(), &resp); errUnmarshal != nil {
+			t.Fatalf("unmarshal(%s): %v", name, errUnmarshal)
+		}
+		if len(resp.Files) != 1 {
+			t.Fatalf("len(files) for %s = %d, want 1", name, len(resp.Files))
+		}
+		return resp.Files[0], rec.Body.String()
+	}
+
+	liveEntry, liveRaw := queryEntry("claude-live-hold.json")
+	if liveEntry["disabled"] != true || liveEntry["status"] != string(coreauth.StatusDisabled) || liveEntry["unavailable"] != true {
+		t.Fatalf("live entry state = (disabled=%v status=%v unavailable=%v), want true/disabled/true", liveEntry["disabled"], liveEntry["status"], liveEntry["unavailable"])
+	}
+	if liveEntry["status_message"] != "account_on_hold" {
+		t.Fatalf("live status_message = %v, want account_on_hold", liveEntry["status_message"])
+	}
+	if strings.Contains(liveRaw, "https://claude.ai/restricted") {
+		t.Fatalf("live response leaked restricted error_uri: %s", liveRaw)
+	}
+
+	reloadedEntry, _ := queryEntry("claude-reloaded-hold.json")
+	if reloadedEntry["disabled"] != true || reloadedEntry["status"] != string(coreauth.StatusDisabled) {
+		t.Fatalf("reloaded entry state = (disabled=%v status=%v), want true/disabled", reloadedEntry["disabled"], reloadedEntry["status"])
+	}
+	if reloadedEntry["status_message"] != "account_on_hold" {
+		t.Fatalf("reloaded status_message = %v, want account_on_hold", reloadedEntry["status_message"])
+	}
+
+	// Non-Claude disabled credential carrying disabled_reason=account_on_hold must not synthesize Claude status_message.
+	otherPath := filepath.Join(authDir, "codex-other-hold.json")
+	if errWrite := os.WriteFile(otherPath, []byte(`{"type":"codex","email":"other@example.com","disabled":true,"disabled_reason":"account_on_hold"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	registerAuthForLookupTest(t, manager, &coreauth.Auth{
+		ID:       "codex-other-hold.json",
+		Index:    "idx-codex-other-hold",
+		FileName: "codex-other-hold.json",
+		Provider: "codex",
+		Status:   coreauth.StatusDisabled,
+		Disabled: true,
+		Metadata: map[string]any{
+			"type":            "codex",
+			"email":           "other@example.com",
+			"disabled":        true,
+			"disabled_reason": "account_on_hold",
+		},
+		Attributes: map[string]string{"path": otherPath, "source": otherPath},
+	})
+	otherEntry, _ := queryEntry("codex-other-hold.json")
+	if otherEntry["status_message"] == "account_on_hold" {
+		t.Fatalf("non-Claude reloaded entry unexpectedly synthesized account_on_hold: status_message=%v", otherEntry["status_message"])
 	}
 }

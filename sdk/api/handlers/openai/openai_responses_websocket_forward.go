@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -29,6 +30,8 @@ type responsesWebsocketForwardOptions struct {
 	suppressError            func(*interfaces.ErrorMessage) bool
 	keepAliveInterval        *time.Duration
 	localInterrupt           *responsesLocalInterrupt
+	obsCollector             *observability.ResponsesEventCollector
+	onFirstObsEvent          func()
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -176,10 +179,22 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				if isResponsesWebsocketCompletionEvent(eventType) && (opts.preserveCompletionOutput == nil || !opts.preserveCompletionOutput()) {
 					payloads[i] = restoreResponsesWebsocketCompletionOutput(payloads[i], outputItemsByIndex, outputItemsFallback)
 				}
+				if eventType == "response.incomplete" {
+					if refusal := sanitizeResponsesContentFilterRefusal(payloads[i]); refusal != nil {
+						payloads[i] = refusal
+					}
+				}
 				if toolCacheTurn != nil {
 					toolCacheTurn.recordResponse(payloads[i])
 				} else {
 					recordResponsesWebsocketToolCallsFromPayload(downstreamSessionKey, payloads[i])
+				}
+				if opts.obsCollector != nil {
+					if opts.onFirstObsEvent != nil && (eventType == "response.output_text.delta" || eventType == "response.reasoning_summary_text.delta" || eventType == "response.reasoning_text.delta" || eventType == "response.function_call_arguments.delta" || eventType == "response.output_item.done" || isResponsesWebsocketCompletionEvent(eventType)) {
+						opts.onFirstObsEvent()
+						opts.onFirstObsEvent = nil
+					}
+					opts.obsCollector.ObserveEvent(payloads[i])
 				}
 				recordPendingToolCallIDsFromPayload(pendingToolCallIDs, payloads[i])
 				var payloadErrMsg *interfaces.ErrorMessage
@@ -203,6 +218,21 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
 						cancel(payloadErrMsg.Error)
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
+					}
+				} else if eventType == "response.failed" {
+					// Known credential quota/cooldown errors are not recoverable on
+					// the same socket and must still consult the replay guard and
+					// route through terminal error normalization.
+					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
+					if errMsg != nil && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+						payloadErrMsg = errMsg
+						if h != nil {
+							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
+						}
+						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							cancel(payloadErrMsg.Error)
+							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
+						}
 					}
 				} else if isResponsesWebsocketCompletionEvent(eventType) || eventType == "response.incomplete" {
 					// response.incomplete ends the turn too. Codex uses it, with
@@ -309,7 +339,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsSessionQuotaExhausted(errMsg.Error) {
+	if coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsSessionQuotaExhausted(errMsg.Error) || isResponsesWebsocketOverloadError(errMsg) {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
@@ -335,16 +365,27 @@ func writeResponsesWebsocketTerminalError(
 		return nil, false, websocket.ErrCloseSent
 	}
 
+	isOverload := isResponsesWebsocketOverloadError(errMsg)
 	if len(payload) == 0 {
 		var errBuild error
 		payload, errBuild = buildResponsesWebsocketErrorPayload(errMsg)
 		if errBuild != nil {
-			_, _ = writer.closeWithoutError()
+			if isOverload {
+				_, _ = writer.closeWithCloseFrame(websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, nil))
+			} else {
+				_, _ = writer.closeWithoutError()
+			}
 			return nil, false, errBuild
 		}
 	}
 
-	wrote, errClose := writer.closeWithPayload(payload)
+	var wrote bool
+	var errClose error
+	if isOverload {
+		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
+	} else {
+		wrote, errClose = writer.closeWithPayload(payload)
+	}
 	if wrote && wsTimelineLog != nil {
 		wsTimelineLog.Append("response", payload, time.Now())
 	}
@@ -663,27 +704,74 @@ func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byt
 		return nil, errSet
 	}
 
-	if errMsg != nil && (errMsg.Addon != nil || coreauth.SafeResponseHeaders(errMsg.Error) != nil) {
+	if errMsg != nil && (errMsg.Addon != nil || coreauth.SafeResponseHeaders(errMsg.Error) != nil || len(body) > 0) {
 		headers := []byte(`{}`)
 		hasHeaders := false
-		for key, values := range errMsg.Addon {
-			if len(values) == 0 {
-				continue
+		seenHeaders := make(map[string]struct{})
+		addHeader := func(key, value string) error {
+			key = strings.TrimSpace(key)
+			value = strings.TrimSpace(value)
+			if key == "" || value == "" {
+				return nil
 			}
-			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\\`, `\\\\`), ".", `\\.`)
-			headers, errSet = sjson.SetBytes(headers, headerPath, values[0])
-			if errSet != nil {
-				return nil, errSet
+			canonical := http.CanonicalHeaderKey(key)
+			if _, exists := seenHeaders[canonical]; exists {
+				return nil
 			}
+			headerPath := strings.ReplaceAll(strings.ReplaceAll(key, `\`, `\\`), ".", `\.`)
+			var errSetHeader error
+			headers, errSetHeader = sjson.SetBytes(headers, headerPath, value)
+			if errSetHeader != nil {
+				return errSetHeader
+			}
+			seenHeaders[canonical] = struct{}{}
 			hasHeaders = true
+			return nil
 		}
 		for key, values := range coreauth.SafeResponseHeaders(errMsg.Error) {
 			if len(values) > 0 {
-				headers, errSet = sjson.SetBytes(headers, key, values[0])
-				if errSet != nil {
+				if errSet = addHeader(key, values[0]); errSet != nil {
 					return nil, errSet
 				}
-				hasHeaders = true
+			}
+		}
+		for key, values := range errMsg.Addon {
+			if len(values) > 0 {
+				if errSet = addHeader(key, values[0]); errSet != nil {
+					return nil, errSet
+				}
+			}
+		}
+		if len(body) > 0 && json.Valid(body) {
+			var errHeader error
+			for _, path := range []string{"headers", "error.headers", "response.error.headers"} {
+				headersNode := gjson.GetBytes(body, path)
+				if !headersNode.Exists() || !headersNode.IsObject() {
+					continue
+				}
+				headersNode.ForEach(func(key, value gjson.Result) bool {
+					name := strings.TrimSpace(key.String())
+					if !isResponsesWebsocketRetryAfterHeader(http.CanonicalHeaderKey(name)) {
+						return true
+					}
+					var val string
+					switch value.Type {
+					case gjson.String:
+						val = value.String()
+					case gjson.Number, gjson.True, gjson.False:
+						val = value.Raw
+					default:
+						return true
+					}
+					if errSetHeader := addHeader(name, val); errSetHeader != nil {
+						errHeader = errSetHeader
+						return false
+					}
+					return true
+				})
+				if errHeader != nil {
+					return nil, errHeader
+				}
 			}
 		}
 		if hasHeaders {
@@ -728,6 +816,80 @@ func writeResponsesWebsocketError(writer *responsesWebsocketWriter, wsTimelineLo
 	return payload, writeResponsesWebsocketPayload(writer, wsTimelineLog, payload, time.Now())
 }
 
+func isResponsesWebsocketRetryAfterHeader(canonical string) bool {
+	return canonical == "Retry-After" || canonical == "Retry-After-Ms"
+}
+
+func responsesWebsocketErrorBody(err error) string {
+	if err == nil {
+		return ""
+	}
+	body := strings.TrimSpace(err.Error())
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		body = strings.TrimSpace(string(responseBody.ResponseBody()))
+	}
+	return body
+}
+
+func isResponsesWebsocketOverloadJSONBody(body string) bool {
+	if body == "" || !gjson.Valid(body) {
+		return false
+	}
+	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.Get(body, path).String()), "service_unavailable_error") {
+			return true
+		}
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.Get(body, path).String()), "server_is_overloaded") {
+			return true
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketOverloadError(errMsg *interfaces.ErrorMessage) bool {
+	if errMsg == nil || errMsg.Error == nil {
+		return false
+	}
+	return isResponsesWebsocketOverloadJSONBody(responsesWebsocketErrorBody(errMsg.Error))
+}
+
+func responsesWebsocketOverloadCloseReason(errMsg *interfaces.ErrorMessage, payload []byte) string {
+	if len(payload) > 0 && gjson.ValidBytes(payload) {
+		if msg := strings.TrimSpace(gjson.GetBytes(payload, "error.message").String()); msg != "" {
+			return msg
+		}
+	}
+	if errMsg != nil && errMsg.Error != nil {
+		body := responsesWebsocketErrorBody(errMsg.Error)
+		if body != "" && gjson.Valid(body) {
+			for _, path := range []string{"error.message", "response.error.message", "body.error.message", "message"} {
+				if msg := strings.TrimSpace(gjson.Get(body, path).String()); msg != "" {
+					return msg
+				}
+			}
+		}
+	}
+	return "server is overloaded"
+}
+
+func isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload []byte) bool {
+	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, path).String()), "subscription_sharing_usage_limit_exceeded") {
+			return true
+		}
+	}
+	return false
+}
+
 // isResponsesWebsocketQuotaOrCooldownError reports a credential quota or
 // cooldown error, which the same upstream socket cannot recover from.
 func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
@@ -745,20 +907,19 @@ func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
 	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "model_cooldown") {
 		return true
 	}
-	body := strings.TrimSpace(err.Error())
-	type responseBodyProvider interface {
-		ResponseBody() []byte
-	}
-	var responseBody responseBodyProvider
-	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
-		body = strings.TrimSpace(string(responseBody.ResponseBody()))
-	}
+	body := responsesWebsocketErrorBody(err)
 	if body == "" || !gjson.Valid(body) {
 		return false
 	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type", "error.code", "code", "response.error.code", "body.error.code"} {
+	for _, path := range []string{"error.type", "type", "error_type", "response.error.type", "response.error_type", "body.error.type", "body.error_type"} {
 		switch strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String())) {
 		case "usage_limit_reached", "model_cooldown":
+			return true
+		}
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		switch strings.ToLower(strings.TrimSpace(gjson.Get(body, path).String())) {
+		case "usage_limit_reached", "model_cooldown", "subscription_sharing_usage_limit_exceeded":
 			return true
 		}
 	}

@@ -14,8 +14,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	usage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -50,6 +53,7 @@ type SessionBinding struct {
 	LastSeen            time.Time          `json:"last_seen"`
 	ExpiresAt           time.Time          `json:"expires_at"`
 	Reason              string             `json:"reason"`
+	LastClientIP        string             `json:"last_client_ip,omitempty"`
 	PendingReason       string             `json:"pending_reason,omitempty"`
 	PendingAuthID       string             `json:"pending_auth_id,omitempty"`
 	Successes           uint64             `json:"successes"`
@@ -118,6 +122,7 @@ type SessionBalancedSelector struct {
 	now            func() time.Time
 	lastCheckpoint time.Time
 	loadErr        error
+	obsRecorder    atomic.Pointer[obsRecorderBox]
 	storeErr       error
 	stopped        bool
 	accounts       func() []*Auth
@@ -278,6 +283,14 @@ func (s *SessionBalancedSelector) account(id string) *Auth {
 	return nil
 }
 
+// noteClientIP records the downstream address of the latest request. Requests
+// without one keep the previous value.
+func (b *SessionBinding) noteClientIP(ctx context.Context) {
+	if ip := strings.TrimSpace(logging.GetClientRequestMetadata(ctx).ResolvedClientIP); ip != "" {
+		b.LastClientIP = ip
+	}
+}
+
 func (s *SessionBalancedSelector) lookup(key string, now time.Time) *SessionBinding {
 	id := s.aliases[key]
 	if id == "" {
@@ -291,6 +304,14 @@ func (s *SessionBalancedSelector) lookup(key string, now time.Time) *SessionBind
 }
 
 func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model string, opts executor.Options, auths []*Auth) (*Auth, error) {
+	var routeEvents []observability.RouteEventRecord
+	defer func() {
+		if rec := activeObsRecorder(s.observabilityRecorder()); rec != nil {
+			for _, ev := range routeEvents {
+				rec.RecordRouteEvent(ev)
+			}
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
@@ -372,7 +393,12 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 			}
 			b.LastSeen = now
 			b.ExpiresAt = now.Add(s.ttl)
+			b.noteClientIP(ctx)
 			s.tag(opts, b)
+			if cap := observability.RequestCaptureFromContext(ctx); cap != nil {
+				cap.SetIdentity(b.SessionID, b.ParentSessionID, b.CallerScope, "")
+				cap.SetRouting(a.Provider, a.ID, authDisplayLabel(a), canonicalModelKey(model), "", "sticky")
+			}
 			if aliasAdded || now.Sub(s.lastCheckpoint) >= 30*time.Second {
 				if err := s.persist(); err != nil {
 					return nil, routingError("session_state_unavailable", "session activity could not be persisted", 503)
@@ -481,7 +507,8 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 			return nil, sessionReconnectRequired()
 		}
 		reason = b.PendingReason
-		b.Migrations = append(b.Migrations, SessionMigration{At: now, From: b.AuthID, To: chosen.ID, Reason: reason})
+		prevAuthID := b.AuthID
+		b.Migrations = append(b.Migrations, SessionMigration{At: now, From: prevAuthID, To: chosen.ID, Reason: reason})
 		if len(b.Migrations) > 16 {
 			b.Migrations = b.Migrations[len(b.Migrations)-16:]
 		}
@@ -490,6 +517,18 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 		b.PendingAuthID = ""
 		b.PendingReason = ""
 		b.Reason = reason
+		routeEvents = append(routeEvents, observability.RouteEventRecord{
+			TS:              now.UTC(),
+			Source:          observability.SourceLive,
+			SessionID:       b.SessionID,
+			ParentSessionID: b.ParentSessionID,
+			Model:           b.Model,
+			Provider:        b.Provider,
+			EventType:       "migrate",
+			FromAuthID:      prevAuthID,
+			ToAuthID:        chosen.ID,
+			Reason:          reason,
+		})
 	} else if b == nil {
 		for id, old := range s.state.Sessions {
 			if !now.Before(old.ExpiresAt) {
@@ -508,10 +547,26 @@ func (s *SessionBalancedSelector) Pick(ctx context.Context, provider, model stri
 		for _, alias := range b.Aliases {
 			s.aliases[alias] = key
 		}
+		routeEvents = append(routeEvents, observability.RouteEventRecord{
+			TS:              now.UTC(),
+			Source:          observability.SourceLive,
+			SessionID:       b.SessionID,
+			ParentSessionID: b.ParentSessionID,
+			Model:           b.Model,
+			Provider:        b.Provider,
+			EventType:       "bind",
+			ToAuthID:        chosen.ID,
+			Reason:          reason,
+		})
 	}
 	b.LastSeen = now
 	b.ExpiresAt = now.Add(s.ttl)
+	b.noteClientIP(ctx)
 	s.tag(opts, b)
+	if cap := observability.RequestCaptureFromContext(ctx); cap != nil {
+		cap.SetIdentity(b.SessionID, b.ParentSessionID, b.CallerScope, "")
+		cap.SetRouting(chosen.Provider, chosen.ID, authDisplayLabel(chosen), b.Model, "", reason)
+	}
 	if err := s.persist(); err != nil {
 		return nil, routingError("session_state_unavailable", "account binding could not be persisted; request was not dispatched", 503)
 	}
@@ -586,6 +641,19 @@ func (s *SessionBalancedSelector) OnResult(r Result) {
 		}
 		if statusCodeFromResult(r.Error) == http.StatusTooManyRequests {
 			s.recordConfirmedQuotaStop(r)
+		}
+		if rec := activeObsRecorder(s.observabilityRecorder()); rec != nil {
+			rec.RecordRouteEvent(observability.RouteEventRecord{
+				TS:              s.now().UTC(),
+				Source:          observability.SourceLive,
+				SessionID:       b.SessionID,
+				ParentSessionID: b.ParentSessionID,
+				Model:           b.Model,
+				Provider:        b.Provider,
+				EventType:       "quota_stop",
+				FromAuthID:      b.AuthID,
+				Reason:          reason,
+			})
 		}
 		_ = s.persist() // A failed commit blocks subsequent selections via storeErr.
 	}
@@ -725,53 +793,103 @@ func (s *SessionBalancedSelector) accountEntries(now time.Time, only map[string]
 
 func (s *SessionBalancedSelector) SetDraining(id string, draining bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.loadErr != nil || s.stopped {
+		s.mu.Unlock()
 		return errors.New("session state unavailable")
 	}
-	if s.account(id) == nil {
+	a := s.account(id)
+	if a == nil {
+		s.mu.Unlock()
 		return errors.New("account not found")
 	}
+	provider := a.Provider
 	s.state.Draining[id] = draining
-	return s.persist()
+	err := s.persist()
+	now := s.now().UTC()
+	s.mu.Unlock()
+	if err == nil {
+		if rec := activeObsRecorder(s.observabilityRecorder()); rec != nil {
+			evType := "undrain"
+			reason := "account resumed"
+			if draining {
+				evType = "drain"
+				reason = "account drained"
+			}
+			rec.RecordRouteEvent(observability.RouteEventRecord{
+				TS:         now,
+				Source:     observability.SourceLive,
+				Provider:   provider,
+				EventType:  evType,
+				FromAuthID: id,
+				Reason:     reason,
+			})
+		}
+	}
+	return err
 }
 
 func (s *SessionBalancedSelector) RequestMove(id, target string, generation uint64) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.loadErr != nil || s.stopped {
+		s.mu.Unlock()
 		return errors.New("session state unavailable")
 	}
 	b := s.state.Sessions[id]
 	if b == nil || !s.now().Before(b.ExpiresAt) {
+		s.mu.Unlock()
 		return errors.New("session not found")
 	}
 	if b.Generation != generation {
+		s.mu.Unlock()
 		return errors.New("session changed; refresh before moving")
 	}
 	a := s.account(target)
 	if s.refreshQuotaStops(nil, s.now()) {
 		if err := s.persist(); err != nil {
+			s.mu.Unlock()
 			return err
 		}
 	}
 	if s.quotaStopReason(target) != "" {
+		s.mu.Unlock()
 		return errors.New("target account has reached the quota stop")
 	}
 	if a != nil {
 		if blocked, _, _ := isAuthBlockedForModel(a, b.Model, s.now()); blocked {
+			s.mu.Unlock()
 			return errors.New("target account is unavailable")
 		}
 	}
 	if a == nil || a.Disabled || a.Provider != b.Provider || s.state.Draining[target] || (s.supports != nil && !s.supports(a, b.Model)) {
+		s.mu.Unlock()
 		return errors.New("target account does not support this session")
 	}
 	if target == b.AuthID {
+		s.mu.Unlock()
 		return errors.New("session already uses this account")
 	}
 	b.PendingAuthID = target
 	b.PendingReason = "manual move"
-	return s.persist()
+	ev := observability.RouteEventRecord{
+		TS:              s.now().UTC(),
+		Source:          observability.SourceLive,
+		SessionID:       b.SessionID,
+		ParentSessionID: b.ParentSessionID,
+		Model:           b.Model,
+		Provider:        b.Provider,
+		EventType:       "manual_move_requested",
+		FromAuthID:      b.AuthID,
+		ToAuthID:        target,
+		Reason:          "manual move",
+	}
+	err := s.persist()
+	s.mu.Unlock()
+	if err == nil {
+		if rec := activeObsRecorder(s.observabilityRecorder()); rec != nil {
+			rec.RecordRouteEvent(ev)
+		}
+	}
+	return err
 }
 
 func (s *SessionBalancedSelector) Stop() {

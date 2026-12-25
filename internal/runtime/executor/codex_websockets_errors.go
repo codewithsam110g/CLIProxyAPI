@@ -44,13 +44,17 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
 	headers := parseCodexWebsocketErrorHeaders(payload)
-	isUsageLimit := isCodexUsageLimitError(out)
-	statusError := statusErr{
-		code:             status,
-		msg:              string(out),
-		credentialScoped: isUsageLimit && !modelLevelCooling,
+	isUsageLimit, isAccountQuota, credentialScoped, _ := codexQuotaErrorScope(out, modelLevelCooling)
+	errCode := status
+	if isUsageLimit || isAccountQuota || isCodexModelCooldownError(out) {
+		errCode = http.StatusTooManyRequests
 	}
-	if retryAfter := parseCodexRetryAfter(status, out, time.Now()); retryAfter != nil {
+	statusError := statusErr{
+		code:             errCode,
+		msg:              string(out),
+		credentialScoped: credentialScoped,
+	}
+	if retryAfter := parseCodexRetryAfter(errCode, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if isCodexWebsocketConnectionLimitError(payload) {
 		retryAfter := time.Duration(0)

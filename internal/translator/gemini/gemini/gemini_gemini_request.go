@@ -36,28 +36,30 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		toolsResult.ForEach(func(_, toolResult gjson.Result) bool {
 			tool := []byte(toolResult.Raw)
 			toolChanged := false
-			if declarations := toolResult.Get("functionDeclarations"); declarations.Exists() {
-				tool, _ = sjson.SetRawBytes(tool, "function_declarations", []byte(declarations.Raw))
-				tool, _ = sjson.DeleteBytes(tool, "functionDeclarations")
-				toolChanged = true
-			}
-
-			declarations := gjson.GetBytes(tool, "function_declarations")
-			if declarations.IsArray() {
+			// Keep the caller's key casing: camelCase declarations carry
+			// parametersJsonSchema, snake_case ones parameters_json_schema.
+			for _, declCfg := range []struct {
+				declKey        string
+				targetParamKey string
+				altParamKey    string
+			}{
+				{declKey: "functionDeclarations", targetParamKey: "parametersJsonSchema", altParamKey: "parameters_json_schema"},
+				{declKey: "function_declarations", targetParamKey: "parameters_json_schema", altParamKey: "parametersJsonSchema"},
+			} {
+				declarations := toolResult.Get(declCfg.declKey)
+				if !declarations.IsArray() {
+					continue
+				}
 				var declarationItems [][]byte
 				declarationsChanged := false
 				declarations.ForEach(func(_, declarationResult gjson.Result) bool {
-					declaration := []byte(declarationResult.Raw)
-					if parameters := declarationResult.Get("parameters"); parameters.Exists() {
-						declaration, _ = sjson.SetRawBytes(declaration, "parametersJsonSchema", []byte(parameters.Raw))
-						declaration, _ = sjson.DeleteBytes(declaration, "parameters")
-						declarationsChanged = true
-					}
+					declaration, changed := normalizeGeminiFunctionDeclaration(declarationResult, declCfg.targetParamKey, declCfg.altParamKey)
+					declarationsChanged = declarationsChanged || changed
 					declarationItems = append(declarationItems, declaration)
 					return true
 				})
 				if declarationsChanged {
-					tool, _ = sjson.SetRawBytes(tool, "function_declarations", translatorcommon.JoinRawArray(declarationItems))
+					tool, _ = sjson.SetRawBytes(tool, declCfg.declKey, translatorcommon.JoinRawArray(declarationItems))
 					toolChanged = true
 				}
 			}
@@ -132,6 +134,11 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 		strJson, _ := util.RenameKey(string(out), "generationConfig.responseSchema", "generationConfig.responseJsonSchema")
 		out = []byte(strJson)
 	}
+	if responseSchema := util.GetGJSONBytesNoCopy(out, "generationConfig.responseJsonSchema"); responseSchema.IsObject() {
+		if normalized := util.NormalizeJSONSchemaNumericConstraints(responseSchema.Raw); normalized != responseSchema.Raw {
+			out, _ = sjson.SetRawBytes(out, "generationConfig.responseJsonSchema", []byte(normalized))
+		}
+	}
 
 	// Backfill empty functionResponse.name from the preceding functionCall.name.
 	// Some clients send function responses with empty names; the Gemini API rejects these.
@@ -139,6 +146,56 @@ func ConvertGeminiRequestToGemini(_ string, inputRawJSON []byte, _ bool) ([]byte
 
 	out = common.AttachDefaultSafetySettings(out, "safetySettings")
 	return out, nil
+}
+
+// normalizeGeminiFunctionDeclaration moves a declaration's Protobuf-style
+// "parameters" schema to targetKey, the JSON Schema carrier matching the
+// declaration's own key casing. Explicit null parameters and a conflicting
+// second carrier are dropped, because Gemini accepts only one schema per
+// declaration. It reports whether the declaration changed.
+func normalizeGeminiFunctionDeclaration(declaration gjson.Result, targetKey, altKey string) ([]byte, bool) {
+	out := []byte(declaration.Raw)
+	if !declaration.IsObject() {
+		return out, false
+	}
+	changed := false
+	remove := func(key string) {
+		out, _ = sjson.DeleteBytes(out, key)
+		changed = true
+	}
+	setSchema := func(key, raw string) {
+		out, _ = sjson.SetRawBytes(out, key, []byte(raw))
+		changed = true
+	}
+
+	parameters := declaration.Get("parameters")
+	target := declaration.Get(targetKey)
+	alt := declaration.Get(altKey)
+	if parameters.Exists() {
+		remove("parameters")
+	}
+	switch {
+	case parameters.IsObject():
+		setSchema(targetKey, util.NormalizeJSONSchemaNumericConstraints(parameters.Raw))
+		if alt.Exists() {
+			remove(altKey)
+		}
+	case target.IsObject():
+		if normalized := util.NormalizeJSONSchemaNumericConstraints(target.Raw); normalized != target.Raw {
+			setSchema(targetKey, normalized)
+		}
+		if alt.Exists() {
+			remove(altKey)
+		}
+	case alt.IsObject():
+		if normalized := util.NormalizeJSONSchemaNumericConstraints(alt.Raw); normalized != alt.Raw {
+			setSchema(altKey, normalized)
+		}
+		if target.Exists() {
+			remove(targetKey)
+		}
+	}
+	return out, changed
 }
 
 // backfillEmptyFunctionResponseNames walks the contents array and for each

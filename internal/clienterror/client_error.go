@@ -106,6 +106,11 @@ func IsRequestFault(status int, err error) bool {
 	if hasModelNotFoundErrorBody(err) {
 		return false
 	}
+	// Cloudflare 403 "error code: 1010" rejects the caller's browser/client
+	// signature (such as a blocked User-Agent) rather than credential validity.
+	if IsCloudflareSignatureBlock(status, err) {
+		return true
+	}
 	if hasRequestFaultBody(err) {
 		return true
 	}
@@ -114,6 +119,7 @@ func IsRequestFault(status int, err error) bool {
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
@@ -219,6 +225,52 @@ func hasRequestFaultBody(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsCloudflareSignatureBlock reports whether a 403 error is Cloudflare's
+// plain-text "error code: 1010" browser-signature rejection caused by the
+// request's client headers (for example a blocked User-Agent) rather than
+// a credential, quota, or model failure.
+func IsCloudflareSignatureBlock(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsCloudflareSignatureBlockText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsCloudflareSignatureBlockText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsCloudflareSignatureBlockText reports whether raw error text is Cloudflare's
+// plain-text "error code: 1010" browser-signature block.
+func IsCloudflareSignatureBlockText(text string) bool {
+	trimmed := unwrapKnownErrorWrapper(strings.TrimSpace(text))
+	if trimmed == "" || json.Valid([]byte(trimmed)) {
+		return false
+	}
+	return strings.EqualFold(trimmed, "error code: 1010")
+}
+
+func unwrapKnownErrorWrapper(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	const streamTerminatedPrefix = "responses stream terminated after "
+	if strings.HasPrefix(strings.ToLower(trimmed), streamTerminatedPrefix) {
+		rest := trimmed[len(streamTerminatedPrefix):]
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			return strings.TrimSpace(rest[colon+1:])
+		}
+	}
+	return trimmed
 }
 
 // IsClientCancellation reports whether an HTTP status code or error represents

@@ -13,12 +13,18 @@ import (
 func ResolveModelInfo(name, modelType string, support *registry.ThinkingSupport) *registry.ModelInfo {
 	trimmedName := strings.TrimSpace(name)
 	baseName := strings.TrimSpace(thinking.ParseSuffix(trimmedName).ModelName)
+	trimmedType := strings.TrimSpace(modelType)
 	info := registry.LookupStaticModelInfo(baseName)
+	if info == nil && strings.EqualFold(trimmedType, "claude") {
+		if nativeID, ok := strings.CutPrefix(strings.ToLower(baseName), "anthropic/"); ok && strings.HasPrefix(nativeID, "claude-") {
+			info = registry.LookupStaticModelInfoByChannel(nativeID, "claude")
+		}
+	}
 	if info == nil {
 		info = &registry.ModelInfo{}
 	}
 	info.ID = trimmedName
-	info.Type = strings.TrimSpace(modelType)
+	info.Type = trimmedType
 	if support != nil {
 		normalized := NormalizeThinkingSupport(support)
 		// Configured levels replace the catalog entry, but the way a known model
@@ -32,7 +38,7 @@ func ResolveModelInfo(name, modelType string, support *registry.ThinkingSupport)
 	return info
 }
 
-// NormalizeThinkingSupport clones and normalizes configured reasoning levels.
+// NormalizeThinkingSupport clones and normalizes configured reasoning levels and modes.
 func NormalizeThinkingSupport(raw *registry.ThinkingSupport) *registry.ThinkingSupport {
 	if raw == nil {
 		return nil
@@ -56,6 +62,15 @@ func NormalizeThinkingSupport(raw *registry.ThinkingSupport) *registry.ThinkingS
 		}
 		seen[level] = struct{}{}
 		normalized.Levels = append(normalized.Levels, level)
+	}
+	normalized.Modes = nil
+	clear(seen)
+	for _, value := range raw.Modes {
+		mode := strings.ToLower(strings.TrimSpace(value))
+		if _, exists := seen[mode]; mode != "" && !exists {
+			seen[mode] = struct{}{}
+			normalized.Modes = append(normalized.Modes, mode)
+		}
 	}
 	return &normalized
 }

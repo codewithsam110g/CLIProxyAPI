@@ -12,14 +12,28 @@ import (
 )
 
 type claudeDiagnosticsRequestState struct {
-	key      string
-	sequence uint64
-	promptID string
+	key                 string
+	sequence            uint64
+	promptID            string
+	promptIndex         int
+	turnIndex           int
+	hasCounters         bool
+	skipMessageIDCommit bool
 }
 
 func injectClaudeDiagnostics(body []byte, auth *cliproxyauth.Auth, sessionID string) ([]byte, claudeDiagnosticsRequestState) {
 	key, sequence, previousMessageID, _, promptID := helps.BeginClaudeContinuity(claudeDiagnosticsCredentialIdentity(auth), sessionID, false, "")
 	return injectClaudeDiagnosticsWithState(body, key, sequence, previousMessageID, promptID)
+}
+
+func injectClaudeDiagnosticsWithContinuity(body []byte, cCtx helps.ClaudeContinuityContext) ([]byte, claudeDiagnosticsRequestState) {
+	updated, state := injectClaudeDiagnosticsWithState(body, cCtx.Key, cCtx.Sequence, cCtx.PreviousMessageID, cCtx.PromptID)
+	if state.key != "" {
+		state.promptIndex = cCtx.PromptIndex
+		state.turnIndex = cCtx.TurnIndex
+		state.hasCounters = true
+	}
+	return updated, state
 }
 
 func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, previousMessageID string, promptIDs ...string) ([]byte, claudeDiagnosticsRequestState) {
@@ -61,6 +75,10 @@ func injectClaudeDiagnosticsWithState(body []byte, key string, sequence uint64, 
 }
 
 func commitClaudeContinuity(state claudeDiagnosticsRequestState, messageID, requestID string) {
+	if state.hasCounters || state.skipMessageIDCommit {
+		helps.CommitClaudeContinuityWithOptions(state.key, state.sequence, messageID, requestID, state.promptID, state.promptIndex, state.turnIndex, state.hasCounters, !state.skipMessageIDCommit)
+		return
+	}
 	helps.CommitClaudeContinuity(state.key, state.sequence, messageID, requestID, state.promptID)
 }
 

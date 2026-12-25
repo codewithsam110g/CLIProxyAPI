@@ -10,6 +10,7 @@ import (
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	executor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -64,6 +65,46 @@ func TestSessionBalancedAtomicFirstAssignmentAndCallerScope(t *testing.T) {
 	}
 	if len(s.Snapshot().Sessions) != 2 {
 		t.Fatal("expected two independent sessions")
+	}
+}
+
+func TestSessionBalancedRecordsLastClientIP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.state")
+	pool := balancedPool()
+	s := NewSessionBalancedSelector(path, time.Hour)
+	pick := func(ip string) {
+		t.Helper()
+		ctx := logging.WithClientRequestMetadata(context.Background(), logging.ClientRequestMetadata{ResolvedClientIP: ip})
+		if _, err := s.Pick(ctx, "codex", "model", balancedOptions("caller", "s"), pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := func() string {
+		t.Helper()
+		sessions := s.Snapshot().Sessions
+		if len(sessions) != 1 {
+			t.Fatalf("sessions = %d, want 1", len(sessions))
+		}
+		return sessions[0].LastClientIP
+	}
+
+	pick("100.64.0.1")
+	if got := last(); got != "100.64.0.1" {
+		t.Fatalf("new binding IP = %q", got)
+	}
+	s.Stop()
+	s = NewSessionBalancedSelector(path, time.Hour)
+	defer s.Stop()
+	if got := last(); got != "100.64.0.1" {
+		t.Fatalf("reloaded IP = %q", got)
+	}
+	pick("100.64.0.2")
+	if got := last(); got != "100.64.0.2" {
+		t.Fatalf("sticky request IP = %q", got)
+	}
+	pick("")
+	if got := last(); got != "100.64.0.2" {
+		t.Fatalf("request without IP cleared it: %q", got)
 	}
 }
 

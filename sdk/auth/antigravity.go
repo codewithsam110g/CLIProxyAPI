@@ -66,7 +66,11 @@ func (AntigravityAuthenticator) Login(ctx context.Context, cfg *config.Config, o
 	}()
 
 	redirectURI := fmt.Sprintf("http://localhost:%d/oauth-callback", port)
-	authURL := authSvc.BuildAuthURL(state, redirectURI)
+	pkceCodes, errPKCE := antigravity.GeneratePKCECodes()
+	if errPKCE != nil {
+		return nil, fmt.Errorf("antigravity: failed to generate PKCE codes: %w", errPKCE)
+	}
+	authURL := authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, pkceCodes.CodeChallenge)
 
 	if !opts.NoBrowser {
 		fmt.Println("Opening browser for antigravity authentication")
@@ -153,7 +157,7 @@ waitForCallback:
 		return nil, fmt.Errorf("antigravity: missing authorization code")
 	}
 
-	tokenResp, errToken := authSvc.ExchangeCodeForTokens(ctx, cbRes.Code, redirectURI)
+	tokenResp, errToken := authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, cbRes.Code, redirectURI, pkceCodes.CodeVerifier)
 	if errToken != nil {
 		return nil, fmt.Errorf("antigravity: token exchange failed: %w", errToken)
 	}
@@ -175,6 +179,9 @@ waitForCallback:
 	// Fetch project ID via loadCodeAssist.
 	projectID := ""
 	if accessToken != "" {
+		authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(map[string]any{
+			antigravity.OAuthClientMetadataKey: tokenResp.OAuthClient,
+		}))
 		fetchedProjectID, errProject := authSvc.FetchProjectID(ctx, accessToken)
 		if errProject != nil {
 			return nil, fmt.Errorf("antigravity: failed to fetch project ID: %w", errProject)
@@ -196,6 +203,8 @@ waitForCallback:
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
 		TokenType:    tokenResp.TokenType,
+		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
 	}, email, projectID), nil
 }
 
@@ -245,8 +254,15 @@ func startAntigravityCallbackServer(port int) (*http.Server, int, <-chan callbac
 
 // FetchAntigravityProjectID exposes project discovery for external callers.
 func FetchAntigravityProjectID(ctx context.Context, accessToken string, httpClient *http.Client) (string, error) {
+	return FetchAntigravityProjectIDForMetadata(ctx, accessToken, nil, httpClient)
+}
+
+// FetchAntigravityProjectIDForMetadata exposes project discovery for external callers,
+// applying metadata-derived headers such as X-Aicode-Account-Track for Unified OAuth tokens.
+func FetchAntigravityProjectIDForMetadata(ctx context.Context, accessToken string, metadata map[string]any, httpClient *http.Client) (string, error) {
 	cfg := &config.Config{}
 	authSvc := antigravity.NewAntigravityAuth(cfg, httpClient)
+	authSvc.SetAccountTrack(antigravity.AccountTrackForMetadata(metadata))
 	return authSvc.FetchProjectID(ctx, accessToken)
 }
 
@@ -259,6 +275,15 @@ type AntigravityTokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int64  `json:"expires_in"`
 	TokenType    string `json:"token_type"`
+	Scope        string `json:"scope,omitempty"`
+	OAuthClient  string `json:"oauth_client,omitempty"`
+}
+
+// AntigravityAccountTrack returns the X-Aicode-Account-Track header value required
+// on Cloud Code v1internal requests for Unified OAuth credentials, or empty string
+// for legacy Consumer credentials.
+func AntigravityAccountTrack(metadata map[string]any) string {
+	return antigravity.AccountTrackForMetadata(metadata)
 }
 
 // AntigravityDefaultCallbackURI returns the default loopback redirect URI for Antigravity OAuth.
@@ -290,6 +315,13 @@ func BuildAntigravityAuthURL(state, redirectURI string) string {
 	return authSvc.BuildAuthURL(state, redirectURI)
 }
 
+// BuildAntigravityUnifiedAuthURLWithPKCE generates the Unified OAuth authorization URL
+// for Antigravity (884354919052 client + flexible-api scope + PKCE S256).
+func BuildAntigravityUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge string) string {
+	authSvc := antigravity.NewAntigravityAuth(nil, nil)
+	return authSvc.BuildUnifiedAuthURLWithPKCE(state, redirectURI, codeChallenge)
+}
+
 // ExchangeAntigravityCode exchanges an authorization code for access and refresh tokens.
 func ExchangeAntigravityCode(ctx context.Context, code, redirectURI string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
 	if strings.TrimSpace(redirectURI) == "" {
@@ -308,6 +340,32 @@ func ExchangeAntigravityCode(ctx context.Context, code, redirectURI string, http
 		RefreshToken: tokenResp.RefreshToken,
 		ExpiresIn:    tokenResp.ExpiresIn,
 		TokenType:    tokenResp.TokenType,
+		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
+	}, nil
+}
+
+// ExchangeAntigravityUnifiedCodeWithPKCE exchanges an authorization code using the Unified
+// Antigravity OAuth client.
+func ExchangeAntigravityUnifiedCodeWithPKCE(ctx context.Context, code, redirectURI, codeVerifier string, httpClient *http.Client) (*AntigravityTokenResponse, error) {
+	if strings.TrimSpace(redirectURI) == "" {
+		redirectURI = AntigravityDefaultCallbackURI()
+	}
+	authSvc := antigravity.NewAntigravityAuth(nil, httpClient)
+	tokenResp, errExchange := authSvc.ExchangeUnifiedCodeForTokensWithPKCE(ctx, code, redirectURI, codeVerifier)
+	if errExchange != nil {
+		return nil, errExchange
+	}
+	if tokenResp == nil {
+		return nil, fmt.Errorf("antigravity: empty token response")
+	}
+	return &AntigravityTokenResponse{
+		AccessToken:  tokenResp.AccessToken,
+		RefreshToken: tokenResp.RefreshToken,
+		ExpiresIn:    tokenResp.ExpiresIn,
+		TokenType:    tokenResp.TokenType,
+		Scope:        tokenResp.Scope,
+		OAuthClient:  tokenResp.OAuthClient,
 	}, nil
 }
 
@@ -330,6 +388,13 @@ func BuildAntigravityAuth(tokenResp *AntigravityTokenResponse, email, projectID 
 		"expires_in":    tokenResp.ExpiresIn,
 		"timestamp":     now.UnixMilli(),
 		"expired":       now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+	}
+	if scope := strings.TrimSpace(tokenResp.Scope); scope != "" {
+		metadata["scope"] = scope
+		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
+	}
+	if oauthClient := strings.TrimSpace(tokenResp.OAuthClient); oauthClient != "" {
+		metadata[antigravity.OAuthClientMetadataKey] = oauthClient
 	}
 	email = strings.TrimSpace(email)
 	if email != "" {

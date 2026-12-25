@@ -23,6 +23,20 @@ func DeleteJSONField(body []byte, key string) []byte {
 	return updated
 }
 
+var reGoogleMessageRetryDuration = regexp.MustCompile(`(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b`)
+
+func parseFirstGoogleMessageRetryDuration(message string) *time.Duration {
+	if message == "" {
+		return nil
+	}
+	if matches := reGoogleMessageRetryDuration.FindStringSubmatch(message); len(matches) > 1 && matches[1] != "" {
+		if duration, errParse := time.ParseDuration(strings.ToLower(matches[1])); errParse == nil && duration > 0 {
+			return &duration
+		}
+	}
+	return nil
+}
+
 // ParseRetryDelay extracts the retry delay from a Google API 429 error response.
 func ParseRetryDelay(errorBody []byte) (*time.Duration, error) {
 	details := gjson.GetBytes(errorBody, "error.details")
@@ -57,7 +71,10 @@ func ParseRetryDelay(errorBody []byte) (*time.Duration, error) {
 		}
 	}
 
-	message := gjson.GetBytes(errorBody, "error.message").String()
+	message := strings.TrimSpace(gjson.GetBytes(errorBody, "error.message").String())
+	if duration := parseFirstGoogleMessageRetryDuration(message); duration != nil {
+		return duration, nil
+	}
 	if message != "" {
 		re := regexp.MustCompile(`after\s+(\d+)s\.?`)
 		if matches := re.FindStringSubmatch(message); len(matches) > 1 {
@@ -67,11 +84,19 @@ func ParseRetryDelay(errorBody []byte) (*time.Duration, error) {
 				return &duration, nil
 			}
 		}
-		reHuman := regexp.MustCompile(`after\s+((?:\d+h)?(?:\d+m)?(?:\d+s)?)\.?`)
-		if matches := reHuman.FindStringSubmatch(strings.ToLower(message)); len(matches) > 1 {
-			duration, err := time.ParseDuration(matches[1])
-			if err == nil && duration > 0 {
-				return &duration, nil
+	}
+
+	if details.Exists() && details.IsArray() {
+		for _, detail := range details.Array() {
+			if strings.TrimSpace(detail.Get("@type").String()) != "type.googleapis.com/google.rpc.LocalizedMessage" {
+				continue
+			}
+			msgRes := detail.Get("message")
+			if msgRes.Type != gjson.String {
+				continue
+			}
+			if duration := parseFirstGoogleMessageRetryDuration(strings.TrimSpace(msgRes.String())); duration != nil {
+				return duration, nil
 			}
 		}
 	}

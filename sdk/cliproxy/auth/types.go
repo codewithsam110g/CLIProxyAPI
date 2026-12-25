@@ -122,6 +122,20 @@ type Auth struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when auth-level availability recovered (re-enable, cooldown
+	// clear, grant/auth recovery, or recovery success). Late failures stamped
+	// at or below it predated recovery and must not re-disable the credential.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when auth-level quota was reset or restored (ResetQuota, early
+	// restoration, or expired credential_quota). Late quota/rate-limit
+	// failures stamped at or below it must not re-cool.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
@@ -338,6 +352,18 @@ type ModelState struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when this model's availability recovered. Late failures stamped
+	// at or below it predated recovery and must not re-cool this model.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when this model's quota was reset or restored. Late quota/rate-limit
+	// failures stamped at or below it must not re-cool this model.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when this model's non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
@@ -765,7 +791,9 @@ func (a *Auth) AccountInfo() (string, string) {
 	if a == nil {
 		return "", ""
 	}
-	switch a.AuthKind() {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	switch a.authKindLocked() {
 	case AuthKindOAuth:
 		if a.Metadata != nil {
 			if v, ok := a.Metadata["email"].(string); ok {
@@ -785,7 +813,7 @@ func (a *Auth) AccountInfo() (string, string) {
 		}
 		return "oauth", ""
 	case AuthKindAPIKey:
-		if apiKey := authAttribute(a, AttributeAPIKey); apiKey != "" {
+		if apiKey := authAttributeLocked(a, AttributeAPIKey); apiKey != "" {
 			return "api_key", apiKey
 		}
 		return "api_key", ""
@@ -796,6 +824,12 @@ func (a *Auth) AccountInfo() (string, string) {
 
 // IsCodexUseSIWC reports whether a Codex auth record is configured to use its nested "siwc" section.
 func IsCodexUseSIWC(a *Auth) bool {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return isCodexUseSIWCLocked(a)
+}
+
+func isCodexUseSIWCLocked(a *Auth) bool {
 	if a == nil {
 		return false
 	}

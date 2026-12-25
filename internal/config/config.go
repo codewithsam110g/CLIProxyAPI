@@ -200,4 +200,7 @@ type Config struct {
 
 	// Payload defines default and override rules for provider payload parameters.
 	Payload PayloadConfig `yaml:"payload" json:"payload"`
+
+	// Observability configures the optional ClickHouse durable observability backend.
+	Observability ObservabilityConfig `yaml:"observability,omitempty" json:"observability,omitempty"`
 }

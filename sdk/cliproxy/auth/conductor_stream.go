@@ -269,6 +269,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			upstreamErr = errStream
 		}
 		durationStream := time.Since(startStream)
+		recordAuthAttempt(ctx, m.ObservabilityRecorder(), auth, provider, execModel, execReq.Model, execOpts, durationStream, errStream, "")
 		if errStream != nil {
 			if errCtx := ctx.Err(); errCtx != nil {
 				m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, execOpts, errStream, ephemeralResult, executionSeq)
@@ -291,6 +292,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 						upstreamErr = errStream
 					}
 					durationRetry := time.Since(startRetry)
+					recordAuthAttempt(ctx, m.ObservabilityRecorder(), auth, provider, execModel, execReq.Model, execOpts, durationRetry, errStream, "unauthorized_refresh")
 					if errStream != nil {
 						warnLogUpstreamFailure(ctx, entry, provider, execModel, auth, durationRetry, errStream)
 						if errCtx := ctx.Err(); errCtx != nil {

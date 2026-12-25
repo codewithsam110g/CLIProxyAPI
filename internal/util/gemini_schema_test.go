@@ -4410,3 +4410,97 @@ func TestCleanJSONSchema_RemovesReadOnlyWriteOnlyKeywords_Issue6778(t *testing.T
 		})
 	}
 }
+
+func TestNormalizeJSONSchemaNumericConstraints_UppercaseProtoSchemaTypes_Issue9293(t *testing.T) {
+	input := `{
+		"type": "OBJECT",
+		"properties": {
+			"strField": {"type": "STRING", "default": {"type": "OBJECT"}, "example": {"type": "NUMBER"}, "examples": [{"type": "INTEGER"}], "const": {"type": "BOOLEAN"}, "enum": ["OBJECT", "STRING"]},
+			"numField": {"type": "NUMBER"},
+			"intField": {"type": "INTEGER"},
+			"boolField": {"type": "BOOLEAN"},
+			"arrField": {"type": "ARRAY", "items": {"type": "STRING"}},
+			"objField": {"type": "OBJECT", "additionalProperties": {"type": "NUMBER"}},
+			"nullField": {"type": "NULL"},
+			"type": {"type": "STRING"},
+			"unionField": {"anyOf": [{"type": "STRING"}, {"type": "NULL"}]},
+			"snakeUnionField": {"any_of": [{"type": "STRING"}, {"type": "INTEGER"}]},
+			"unknownType": {"type": "TYPE_UNSPECIFIED"},
+			"a\\b": {"type": "STRING"},
+			":colon": {"type": "NUMBER"}
+		},
+		"$defs": {
+			"Tag": {"type": "STRING"}
+		},
+		"x-metadata": {"type": "OBJECT", "any_of": [{"type": "STRING"}]}
+	}`
+
+	check := func(t *testing.T, got string) {
+		t.Helper()
+		parsed := gjson.Parse(got)
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{"type", "object"},
+			{"properties.strField.type", "string"},
+			{"properties.numField.type", "number"},
+			{"properties.intField.type", "integer"},
+			{"properties.boolField.type", "boolean"},
+			{"properties.arrField.type", "array"},
+			{"properties.arrField.items.type", "string"},
+			{"properties.objField.type", "object"},
+			{"properties.objField.additionalProperties.type", "number"},
+			{"properties.nullField.type", "null"},
+			{"properties.type.type", "string"},
+			{"properties.unionField.anyOf.0.type", "string"},
+			{"properties.unionField.anyOf.1.type", "null"},
+			{"properties.snakeUnionField.any_of.0.type", "string"},
+			{"properties.snakeUnionField.any_of.1.type", "integer"},
+			{"properties.unknownType.type", "TYPE_UNSPECIFIED"},
+			{"$defs.Tag.type", "string"},
+			{"properties.strField.default.type", "OBJECT"},
+			{"properties.strField.example.type", "NUMBER"},
+			{"properties.strField.examples.0.type", "INTEGER"},
+			{"properties.strField.const.type", "BOOLEAN"},
+			{"properties.strField.enum.0", "OBJECT"},
+			{"x-metadata.type", "OBJECT"},
+			{"x-metadata.any_of.0.type", "STRING"},
+		} {
+			val := parsed.Get(tc.path)
+			if val.Type != gjson.String || val.String() != tc.want {
+				t.Errorf("%s = %s (type %v), want %q; output=%s", tc.path, val.Raw, val.Type, tc.want, got)
+			}
+		}
+		props := parsed.Get("properties").Map()
+		if v := props[`a\b`].Get("type"); v.Type != gjson.String || v.String() != "string" {
+			t.Errorf(`properties["a\\b"].type = %s, want string; output=%s`, v.Raw, got)
+		}
+		if v := props[":colon"].Get("type"); v.Type != gjson.String || v.String() != "number" {
+			t.Errorf(`properties[":colon"].type = %s, want number; output=%s`, v.Raw, got)
+		}
+	}
+
+	t.Run("NormalizeJSONSchemaNumericConstraints", func(t *testing.T) {
+		check(t, NormalizeJSONSchemaNumericConstraints(input))
+	})
+
+	t.Run("unicode-escaped type key and uppercase value", func(t *testing.T) {
+		escaped := `{"\u0074ype":"\u004fBJECT","\u0070roperties":{"q":{"\u0074ype":"STRING"}}}`
+		got := NormalizeJSONSchemaNumericConstraints(escaped)
+		parsed := gjson.Parse(got)
+		if v := parsed.Get("type"); v.Type != gjson.String || v.String() != "object" {
+			t.Fatalf("type = %s, want object; output=%s", v.Raw, got)
+		}
+		if v := parsed.Get("properties.q.type"); v.Type != gjson.String || v.String() != "string" {
+			t.Fatalf("properties.q.type = %s, want string; output=%s", v.Raw, got)
+		}
+	})
+
+	t.Run("already lowercase schema returns unchanged", func(t *testing.T) {
+		lower := `{"type":"object","properties":{"q":{"type":"string"}}}`
+		if got := NormalizeJSONSchemaNumericConstraints(lower); got != lower {
+			t.Fatalf("expected unchanged lowercase schema, got %s", got)
+		}
+	})
+}

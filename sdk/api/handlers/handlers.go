@@ -18,8 +18,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -166,7 +168,14 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		code = "insufficient_quota"
+		var authErr *coreauth.Error
+		if clienterror.IsCloudflareSignatureBlock(status, err) ||
+			clienterror.IsCloudflareSignatureBlockText(errText) ||
+			(errors.As(err, &authErr) && authErr != nil && clienterror.IsCloudflareSignatureBlockText(authErr.Message)) {
+			code = "unauthorized_client"
+		} else {
+			code = "insufficient_quota"
+		}
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
@@ -325,7 +334,7 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if executionSessionID := executionSessionIDFromContext(ctx); executionSessionID != "" {
 		meta[coreexecutor.ExecutionSessionMetadataKey] = executionSessionID
 	}
-	if callerScope := requestCallerScope(ginCtx); callerScope != "" {
+	if callerScope := RequestCallerScope(ginCtx); callerScope != "" {
 		meta[coreexecutor.CallerScopeMetadataKey] = callerScope
 	}
 	if disallowFreeAuthFromContext(ctx) {
@@ -381,7 +390,9 @@ func enrichContextWithSessionHierarchy(ctx context.Context, headers http.Header,
 	return EnrichContextWithSessionHierarchy(ctx, headers, payload, metadata)
 }
 
-func requestCallerScope(ginCtx *gin.Context) string {
+// RequestCallerScope returns the irreversible caller scope derived from the authenticated
+// downstream principal stored on ginCtx ("userApiKey"), or empty if unavailable.
+func RequestCallerScope(ginCtx *gin.Context) string {
 	if ginCtx == nil {
 		return ""
 	}
@@ -618,6 +629,11 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 			parentCtx = logging.WithRequestID(parentCtx, requestID)
 		} else if requestID = logging.GetGinRequestID(c); requestID != "" {
 			parentCtx = logging.WithRequestID(parentCtx, requestID)
+		}
+	}
+	if requestCtx != nil && observability.RequestCaptureFromContext(parentCtx) == nil {
+		if obsCap := observability.RequestCaptureFromContext(requestCtx); obsCap != nil {
+			parentCtx = observability.WithRequestCapture(parentCtx, obsCap)
 		}
 	}
 	newCtx, cancel := context.WithCancel(parentCtx)

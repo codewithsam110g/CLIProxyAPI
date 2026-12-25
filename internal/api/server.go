@@ -25,11 +25,13 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/http2"
 	"gopkg.in/yaml.v3"
@@ -106,6 +108,75 @@ type Server struct {
 
 	exampleAPIKeySafeModeEnabled bool
 	exampleAPIKeySafeModeActive  atomic.Bool
+
+	obsState    atomic.Pointer[serverObservabilityState]
+	obsOwned    bool
+	obsInjected bool
+	obsReloadMu sync.Mutex
+}
+
+type serverObservabilityState struct {
+	recorder observability.Recorder
+	query    *observability.QueryService
+	cfg      observability.Config
+}
+
+type observabilityUsageSink struct{}
+
+func (observabilityUsageSink) HandleUsage(ctx context.Context, r usage.Record) {
+	cap := observability.RequestCaptureFromContext(ctx)
+	if cap == nil {
+		return
+	}
+	b := r.Detail.TokenBreakdown
+	if b.Valid() {
+		cap.SetUsage(
+			b.Input.TotalTokens,
+			b.Input.CacheReadTokens,
+			b.Input.CacheWriteTokens,
+			b.Output.TotalTokens,
+			b.Output.ReasoningTokens,
+			string(b.Quality),
+		)
+	}
+	if strings.TrimSpace(r.AuthID) != "" || strings.TrimSpace(r.Provider) != "" || strings.TrimSpace(r.ResponseModel) != "" {
+		cap.SetRouting(r.Provider, r.AuthID, "", r.Alias, r.ResponseModel, "")
+	}
+}
+
+func (s *Server) observabilityState() (observability.Recorder, observability.Config) {
+	if s == nil {
+		return nil, observability.DefaultConfig()
+	}
+	st := s.obsState.Load()
+	if st == nil {
+		return nil, observability.DefaultConfig()
+	}
+	return st.recorder, st.cfg
+}
+
+func buildServerObservabilityState(cfg *config.Config) (*serverObservabilityState, bool) {
+	if cfg == nil || !cfg.Observability.Enabled {
+		return &serverObservabilityState{
+			recorder: observability.NoopRecorder{},
+			cfg:      observability.DefaultConfig(),
+		}, false
+	}
+	obsCfg := cfg.Observability.ToRuntimeConfig()
+	client, err := observability.NewClient(obsCfg)
+	if err != nil {
+		log.WithError(err).Warn("observability: invalid clickhouse configuration; keeping recorder disabled")
+		return &serverObservabilityState{
+			recorder: observability.NoopRecorder{},
+			cfg:      observability.DefaultConfig(),
+		}, false
+	}
+	rec := observability.NewAsyncRecorder(obsCfg, client)
+	return &serverObservabilityState{
+		recorder: rec,
+		query:    observability.NewQueryService(client, rec),
+		cfg:      obsCfg,
+	}, true
 }
 
 // NewServer creates and initializes a new API server instance.
@@ -218,6 +289,38 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	applyClaudeToolSearchConfig(cfg)
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
+	usage.RegisterNamedPlugin("observability-capture", observabilityUsageSink{})
+	if optionState.obsRecorder != nil || optionState.obsQuery != nil {
+		obsCfg := observability.DefaultConfig()
+		if cfg != nil {
+			obsCfg = cfg.Observability.ToRuntimeConfig()
+		}
+		if provider, ok := optionState.obsRecorder.(interface{ RuntimeConfig() observability.Config }); ok && provider != nil {
+			obsCfg = provider.RuntimeConfig()
+		}
+		st := &serverObservabilityState{
+			recorder: optionState.obsRecorder,
+			query:    optionState.obsQuery,
+			cfg:      obsCfg,
+		}
+		if st.recorder == nil {
+			st.recorder = observability.NoopRecorder{}
+		}
+		s.obsState.Store(st)
+		s.obsInjected = true
+		if authManager != nil {
+			authManager.SetObservabilityRecorder(st.recorder)
+		}
+		s.mgmt.SetObservability(st.recorder, st.query)
+	} else {
+		st, owned := buildServerObservabilityState(cfg)
+		s.obsState.Store(st)
+		s.obsOwned = owned
+		if authManager != nil {
+			authManager.SetObservabilityRecorder(st.recorder)
+		}
+		s.mgmt.SetObservability(st.recorder, st.query)
+	}
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	if optionState.localPassword != "" {
@@ -453,6 +556,22 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.mgmt != nil {
 		if errPortal := s.mgmt.ClosePortal(); errPortal != nil && errCloseServer == nil {
 			errCloseServer = errPortal
+		}
+	}
+	s.obsReloadMu.Lock()
+	owned := s.obsOwned
+	st := s.obsState.Load()
+	s.obsOwned = false
+	s.obsReloadMu.Unlock()
+	if owned && st != nil && st.recorder != nil {
+		closeCtx := ctx
+		if closeCtx == nil {
+			var cancel context.CancelFunc
+			closeCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+		}
+		if errObs := st.recorder.Close(closeCtx); errObs != nil {
+			log.WithError(errObs).Debug("observability: shutdown drain returned error")
 		}
 	}
 	if errCloseServer != nil {

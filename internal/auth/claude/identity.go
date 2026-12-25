@@ -5,7 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 )
 
 const (
@@ -14,13 +15,9 @@ const (
 	claudeDeviceIDByteSize     = 32
 )
 
-// claudeDevicePoolMu guards every concurrent access to a Claude credential's
-// Auth.Metadata map, not just the device pool. A single Auth is shared by all
-// in-flight requests using that credential, and Go maps are not safe for
-// concurrent read/write, so the account-profile and refresh paths have to take
-// the same lock as the pool paths. Reaching into Auth.Metadata directly from a
-// request path is a data race even when the keys differ.
-var claudeDevicePoolMu sync.Mutex
+// Use the same lock as SDK classification: even reads and writes of different
+// keys on a shared credential must be synchronized.
+var claudeDevicePoolMu = &baseauth.MetadataMu
 
 // GenerateDeviceIDPool creates the fixed-size device pool stored with a Claude credential.
 func GenerateDeviceIDPool() ([]string, error) {
@@ -179,13 +176,28 @@ func ReadMetadataString(metadata *map[string]any, key string) string {
 	if metadata == nil {
 		return ""
 	}
-	claudeDevicePoolMu.Lock()
-	defer claudeDevicePoolMu.Unlock()
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
 
 	if *metadata == nil {
 		return ""
 	}
 	value, _ := (*metadata)[key].(string)
+	return value
+}
+
+// ReadMetadataBool reads a boolean-valued metadata entry under the metadata lock.
+func ReadMetadataBool(metadata *map[string]any, key string) bool {
+	if metadata == nil {
+		return false
+	}
+	claudeDevicePoolMu.RLock()
+	defer claudeDevicePoolMu.RUnlock()
+
+	if *metadata == nil {
+		return false
+	}
+	value, _ := (*metadata)[key].(bool)
 	return value
 }
 

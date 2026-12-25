@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -27,6 +28,8 @@ type serverOptionConfig struct {
 	pluginHost            *pluginhost.Host
 	configReloadHook      func(context.Context, *config.Config)
 	exampleAPIKeySafeMode bool
+	obsRecorder           observability.Recorder
+	obsQuery              *observability.QueryService
 }
 
 // ServerOption customises HTTP server construction.
@@ -132,5 +135,13 @@ func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOpti
 func WithExampleAPIKeySafeMode() ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.exampleAPIKeySafeMode = true
+	}
+}
+
+// WithObservabilityRecorder injects a caller-managed observability recorder and query service.
+func WithObservabilityRecorder(recorder observability.Recorder, query *observability.QueryService) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.obsRecorder = recorder
+		cfg.obsQuery = query
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sigcompat "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -86,6 +87,45 @@ func sanitizeClaudeMessagesForClaudeUpstreamWithDebug(ctx context.Context, body 
 		logClaudeSignatureSanitizeReport(ctx, baseModel, report)
 	}
 	return helps.NormalizeClaudeToolCallIDs(sanitizeClaudeWebSearchDomains(sanitized))
+}
+
+// Anthropic rejects zero-length text blocks. Other Messages gateways own their
+// validation policy, and whitespace-only text is meaningful to callers.
+func stripEmptyAnthropicTextBlocks(body []byte, baseURL string) []byte {
+	if !isAnthropicUpstreamBase(baseURL) {
+		return body
+	}
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() || !strings.Contains(messages.Raw, `""`) {
+		return body
+	}
+	// Delete in reverse order so the original message and block indices stay valid.
+	turns := messages.Array()
+	for i := len(turns) - 1; i >= 0; i-- {
+		content := turns[i].Get("content")
+		if !content.IsArray() || !strings.Contains(content.Raw, `""`) {
+			continue
+		}
+		parts := content.Array()
+		var empty []int
+		for j, part := range parts {
+			if part.Get("type").String() == "text" && part.Get("text").Raw == `""` {
+				empty = append(empty, j)
+			}
+		}
+		if len(empty) == len(parts) && len(empty) > 0 && turns[i].Get("role").String() == "assistant" {
+			if updated, errDel := sjson.DeleteBytes(body, fmt.Sprintf("messages.%d", i)); errDel == nil {
+				body = updated
+			}
+			continue
+		}
+		for j := len(empty) - 1; j >= 0; j-- {
+			if updated, errDel := sjson.DeleteBytes(body, fmt.Sprintf("messages.%d.content.%d", i, empty[j])); errDel == nil {
+				body = updated
+			}
+		}
+	}
+	return body
 }
 
 // sanitizeClaudeWebSearchDomains removes empty allowed_domains/blocked_domains
@@ -260,21 +300,22 @@ func (e *ClaudeExecutor) supportsNativeToolSearch(toolSearch bool, auth *cliprox
 }
 
 // pinResponsesSystemItemPlacement decides, before translation, whether the
-// Responses translator keeps mid-session system items in place as role=system
-// turns, which keeps the prompt-cache prefix of earlier turns stable. The turn
-// needs the cloaked Claude Code wire and a model that accepts it. Strict
-// cloaking drops every caller system instruction and rebuild_mid_system_message
-// folds the turns into the system field, so both keep the top-level path, as
-// does an uncloaked request, which forwards the caller's payload shape.
+// OpenAI Responses and Chat Completions translators keep mid-session system
+// items in place as role=system turns, which keeps the prompt-cache prefix of
+// earlier turns stable. The turn needs the cloaked Claude Code wire and a model
+// that accepts it. Strict cloaking drops every caller system instruction and
+// rebuild_mid_system_message folds the turns into the system field, so both keep
+// the top-level path, as does an uncloaked request, which forwards the caller's
+// payload shape.
 func (e *ClaudeExecutor) pinResponsesSystemItemPlacement(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, upstreamModel string, policy claudeWirePolicy, settings claudeCloakSettings) context.Context {
-	if from != sdktranslator.FormatOpenAIResponse {
+	if from != sdktranslator.FormatOpenAIResponse && from != sdktranslator.FormatOpenAI {
 		return ctx
 	}
 	inPlace := policy.Cloak &&
 		!settings.strictMode &&
 		!util.IsClaudeLegacySystemReminderModel(upstreamModel) &&
 		!rebuildMidSystemMessageEnabled(e.cfg, auth)
-	return responsesclaude.WithTopLevelSystemItems(ctx, !inPlace)
+	return translatorcommon.WithClaudeTopLevelSystemItems(ctx, !inPlace)
 }
 
 // applyNativeToolSearchFallback removes Codex tool_search from a Responses

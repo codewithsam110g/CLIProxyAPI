@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -472,6 +473,17 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
 			}
+			if strings.HasPrefix(c.Request.URL.Path, "/v8/management/") {
+				fileData["excluded_models"] = extractExcludedModelsFromJSON(data)
+				if prefix := strings.TrimSpace(gjson.GetBytes(data, "prefix").String()); prefix != "" {
+					fileData["prefix"] = prefix
+				}
+				if proxyURL := strings.TrimSpace(gjson.GetBytes(data, "proxy_url").String()); proxyURL != "" {
+					fileData["proxy_url"] = proxyURL
+				} else if proxyURL := strings.TrimSpace(gjson.GetBytes(data, "proxy-url").String()); proxyURL != "" {
+					fileData["proxy_url"] = proxyURL
+				}
+			}
 		}
 
 		files = append(files, fileData)
@@ -662,6 +674,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		name = auth.ID
 	}
 	unavailable, status, statusMessage, nextRetryAfter := reconcileAuthFileCooldownState(auth, time.Now().UTC())
+	if statusMessage == "" && coreauth.HasClaudeAccountOnHoldDisabled(auth) {
+		statusMessage = coreauth.ClaudeAccountOnHoldErrorCode
+	}
 	entry := gin.H{
 		"id":             auth.ID,
 		"auth_index":     auth.Index,
@@ -784,6 +799,30 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {
 		entry["request_retry"] = requestRetry
 	}
+	if quota.v8 {
+		entry["excluded_models"] = extractAuthExcludedModels(auth)
+		if prefix := strings.TrimSpace(auth.Prefix); prefix != "" {
+			entry["prefix"] = prefix
+		} else if auth.Metadata != nil {
+			if rawPrefix, ok := auth.Metadata["prefix"].(string); ok {
+				if trimmed := strings.TrimSpace(rawPrefix); trimmed != "" {
+					entry["prefix"] = trimmed
+				}
+			}
+		}
+		if proxyURL := strings.TrimSpace(auth.ProxyURL); proxyURL != "" {
+			entry["proxy_url"] = proxyURL
+		} else if auth.Metadata != nil {
+			for _, key := range []string{"proxy_url", "proxy-url"} {
+				if rawProxy, ok := auth.Metadata[key].(string); ok {
+					if trimmed := strings.TrimSpace(rawProxy); trimmed != "" {
+						entry["proxy_url"] = trimmed
+						break
+					}
+				}
+			}
+		}
+	}
 	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		entry["siwc_bind_supported"] = siwcBindEligible(auth)
 		entry["use_siwc"] = coreauth.IsCodexUseSIWC(auth)
@@ -806,6 +845,41 @@ func authFileRequestRetryFromJSON(data []byte) (int, bool) {
 		return 0, false
 	}
 	return (&coreauth.Auth{Metadata: metadata}).RequestRetryOverride()
+}
+
+func extractAuthExcludedModels(auth *coreauth.Auth) []string {
+	if auth == nil {
+		return []string{}
+	}
+	if auth.Metadata != nil {
+		if excluded, err := synthesizer.ExtractExcludedModelsFromMetadata(auth.Metadata); err == nil && len(excluded) > 0 {
+			return excluded
+		}
+	}
+	if raw := strings.TrimSpace(authAttribute(auth, "excluded_models")); raw != "" {
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{}
+}
+
+func extractExcludedModelsFromJSON(data []byte) []string {
+	var metadata map[string]any
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return []string{}
+	}
+	if excluded, err := synthesizer.ExtractExcludedModelsFromMetadata(metadata); err == nil && len(excluded) > 0 {
+		return excluded
+	}
+	return []string{}
 }
 
 // quotaObservationPayload exposes only passive provider observations. Cooldown

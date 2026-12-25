@@ -469,7 +469,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 			},
 		},
 		XAI:    config.XAIConfig{InjectXSearch: true},
-		Claude: config.ClaudeConfig{ToolSearch: true},
+		Claude: config.ClaudeConfig{ToolSearch: true, ServerSideFallback: true},
 		ClaudeKey: []config.ClaudeKey{
 			{APIKey: "c1", BaseURL: "http://new", ProxyURL: "http://p", Headers: map[string]string{"H": "1"}, ExcludedModels: []string{"a"}},
 			{APIKey: "c2"},
@@ -522,6 +522,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 	expectContains(t, details, `antigravity.connection-pool.idle-conn-timeout: "30s" -> "10s"`)
 	expectContains(t, details, "xai.inject-x-search: false -> true")
 	expectContains(t, details, "claude.tool-search: false -> true")
+	expectContains(t, details, "claude.server-side-fallback: false -> true")
 	expectContains(t, details, "api-keys count: 1 -> 2")
 	expectContains(t, details, "claude-api-key count: 1 -> 2")
 	expectContains(t, details, "codex-api-key count: 1 -> 2")
@@ -529,6 +530,24 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 	expectContains(t, details, "remote-management.disable-auto-update-panel: false -> true")
 	expectContains(t, details, "remote-management.panel-github-repository: old -> new")
 	expectContains(t, details, "remote-management.secret-key: deleted")
+}
+
+func TestDiffConfigs_ClaudeUpstreamRequestCompression(t *testing.T) {
+	oldCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: false}}
+	newCfg := &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}
+	joined := strings.Join(BuildConfigChangeDetails(oldCfg, newCfg), "\n")
+	if !strings.Contains(joined, "claude.upstream-request-compression: false -> true") {
+		t.Fatalf("BuildConfigChangeDetails() missing compression diff in:\n%s", joined)
+	}
+}
+
+func TestDiffConfigs_ClaudeServerSideFallback(t *testing.T) {
+	oldCfg := &config.Config{Claude: config.ClaudeConfig{ServerSideFallback: false}}
+	newCfg := &config.Config{Claude: config.ClaudeConfig{ServerSideFallback: true}}
+	joined := strings.Join(BuildConfigChangeDetails(oldCfg, newCfg), "\n")
+	if !strings.Contains(joined, "claude.server-side-fallback: false -> true") {
+		t.Fatalf("BuildConfigChangeDetails() missing server-side-fallback diff in:\n%s", joined)
+	}
 }
 
 func TestBuildConfigChangeDetails_AllBranches(t *testing.T) {

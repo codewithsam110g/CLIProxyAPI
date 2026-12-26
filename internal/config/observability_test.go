@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
+	"gopkg.in/yaml.v3"
 )
 
 func TestObservabilityConfigDefaultsAndV8Validation(t *testing.T) {
@@ -99,5 +100,52 @@ func TestObservabilityConfigDefaultsDisabledAndValidationRejectsBadDB(t *testing
 	}
 	if _, err := LoadConfig(badFile); err == nil {
 		t.Fatal("expected invalid clickhouse database name to fail validation")
+	}
+}
+
+func TestObservabilityStorageOptions(t *testing.T) {
+	load := func(t *testing.T, clickhouse string) (*Config, error) {
+		t.Helper()
+		raw := "config-version: 8\nserver:\n  port: 8317\nobservability:\n  enabled: true\n  clickhouse:\n    database: \"cliproxy_obs\"\n" + clickhouse
+		if err := ValidateV8Config([]byte(raw)); err != nil {
+			return nil, err
+		}
+		file := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(file)
+	}
+
+	for _, tc := range []struct {
+		name, yaml, mode string
+		strip, delta     bool
+	}{
+		{"defaults", "", observability.CaptureBodiesErrors, true, true},
+		{"capture disabled", "    capture-bodies: false\n", observability.CaptureBodiesNone, true, true},
+		{"explicit", "    capture-bodies-mode: all\n    strip-base64-media: false\n    delta-messages: false\n", observability.CaptureBodiesAll, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(t, tc.yaml)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Observability.ToRuntimeConfig().ClickHouse
+			if got.CaptureBodiesMode != tc.mode || got.StripBase64Media != tc.strip || got.DeltaMessages != tc.delta {
+				t.Fatalf("mode %q strip %v delta %v", got.CaptureBodiesMode, got.StripBase64Media, got.DeltaMessages)
+			}
+		})
+	}
+
+	if _, err := load(t, "    capture-bodies-mode: sometimes\n"); err == nil {
+		t.Fatal("expected invalid capture-bodies-mode to fail validation")
+	}
+
+	out, err := yaml.Marshal(ObservabilityConfig{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "enabled: true\n" {
+		t.Fatalf("unset options were serialized: %s", out)
 	}
 }

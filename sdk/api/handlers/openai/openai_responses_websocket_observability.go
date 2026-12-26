@@ -10,16 +10,12 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 )
 
-func recorderCaptureSettings(rec observability.Recorder) (int, bool) {
+// recorderCaptureSettings returns the recorder's settings with defaults applied.
+func recorderCaptureSettings(rec observability.Recorder) observability.ClickHouseConfig {
 	if provider, ok := rec.(interface{ RuntimeConfig() observability.Config }); ok && provider != nil {
-		cfg := provider.RuntimeConfig()
-		maxBytes := cfg.ClickHouse.MaxBodyBytes
-		if maxBytes <= 0 {
-			maxBytes = observability.DefaultMaxBodyBytes
-		}
-		return maxBytes, cfg.ClickHouse.CaptureBodies
+		return provider.RuntimeConfig().WithDefaults().ClickHouse
 	}
-	return observability.DefaultMaxBodyBytes, true
+	return observability.DefaultConfig().ClickHouse
 }
 
 func recordResponsesWebsocketTurn(
@@ -41,7 +37,7 @@ func recordResponsesWebsocketTurn(
 	if rec == nil || !rec.Enabled() || collector == nil {
 		return
 	}
-	maxBodyBytes, captureBodies := recorderCaptureSettings(rec)
+	capture := recorderCaptureSettings(rec)
 	path := "/v1/responses"
 	clientIP := ""
 	headerProject := ""
@@ -144,8 +140,14 @@ func recordResponsesWebsocketTurn(
 
 	var reqBodyStr, respBodyStr string
 	var bodyTruncated uint8
-	if captureBodies {
-		truncReq, tReq := observability.TruncateUTF8(requestJSON, maxBodyBytes)
+	hasErr := errorClass != "" || errorMessage != ""
+	if observability.ShouldStoreRawBodies(capture.CaptureBodiesMode, int(statusCode)) || (capture.CaptureBodiesMode == observability.CaptureBodiesErrors && hasErr) {
+		// Strip media before truncating, while the request is still valid JSON.
+		storedReq := requestJSON
+		if capture.StripBase64Media {
+			storedReq = observability.StripBase64Media(storedReq)
+		}
+		truncReq, tReq := observability.TruncateUTF8(storedReq, capture.MaxBodyBytes)
 		if tReq {
 			bodyTruncated = 1
 		}
@@ -153,6 +155,9 @@ func recordResponsesWebsocketTurn(
 		rawResp, tResp := collector.RawBody()
 		if tResp {
 			bodyTruncated = 1
+		}
+		if capture.StripBase64Media {
+			rawResp = observability.StripBase64MediaString(rawResp)
 		}
 		respBodyStr = rawResp
 	}

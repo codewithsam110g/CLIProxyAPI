@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -49,6 +50,13 @@ const (
 	// SourceAgySync marks rows pushed by the Antigravity CLI sync agent.
 	SourceAgySync = "agy_sync"
 
+	// CaptureBodiesErrors stores raw wire bodies only for failed requests.
+	CaptureBodiesErrors = "errors"
+	// CaptureBodiesAll stores raw wire bodies for every request.
+	CaptureBodiesAll = "all"
+	// CaptureBodiesNone never stores raw wire bodies.
+	CaptureBodiesNone = "none"
+
 	// Protocol identifiers stored in obs_requests.protocol.
 	ProtocolClaude          = "claude"
 	ProtocolOpenAIChat      = "openai-chat"
@@ -88,8 +96,39 @@ type ClickHouseConfig struct {
 	MaxDiskBytes     int64
 	MinFreeDiskBytes int64
 	CaptureBodies    bool
-	MaxBodyBytes     int
-	DiskCheckPath    string
+	// CaptureBodiesMode is "errors", "all", or "none". When empty it follows CaptureBodies.
+	CaptureBodiesMode string
+	// StripBase64Media replaces inline base64 media with a short placeholder.
+	StripBase64Media bool
+	// DeltaMessages stores only new messages after the first turn of a session.
+	DeltaMessages bool
+	MaxBodyBytes  int
+	DiskCheckPath string
+}
+
+// EffectiveCaptureBodiesMode resolves the raw body capture mode. An explicit mode
+// wins over CaptureBodies; unknown values are returned as is for Validate to reject.
+func (c ClickHouseConfig) EffectiveCaptureBodiesMode() string {
+	if mode := strings.ToLower(strings.TrimSpace(c.CaptureBodiesMode)); mode != "" {
+		return mode
+	}
+	if c.CaptureBodies {
+		return CaptureBodiesErrors
+	}
+	return CaptureBodiesNone
+}
+
+// ShouldStoreRawBodies reports whether raw wire bodies are stored for a request
+// that finished with statusCode.
+func ShouldStoreRawBodies(mode string, statusCode int) bool {
+	switch mode {
+	case CaptureBodiesAll:
+		return true
+	case CaptureBodiesErrors:
+		return statusCode >= http.StatusBadRequest
+	default:
+		return false
+	}
 }
 
 // Config configures the observability subsystem.
@@ -103,18 +142,21 @@ func DefaultConfig() Config {
 	return Config{
 		Enabled: false,
 		ClickHouse: ClickHouseConfig{
-			Endpoint:         DefaultClickHouseEndpoint,
-			Database:         DefaultClickHouseDatabase,
-			Username:         DefaultClickHouseUsername,
-			BatchSize:        DefaultBatchSize,
-			FlushIntervalMs:  DefaultFlushIntervalMs,
-			MaxQueueItems:    DefaultMaxQueueItems,
-			MaxQueueBytes:    DefaultMaxQueueBytes,
-			MaxDiskBytes:     DefaultMaxDiskBytes,
-			MinFreeDiskBytes: DefaultMinFreeDiskBytes,
-			CaptureBodies:    true,
-			MaxBodyBytes:     DefaultMaxBodyBytes,
-			DiskCheckPath:    DefaultDiskCheckPath,
+			Endpoint:          DefaultClickHouseEndpoint,
+			Database:          DefaultClickHouseDatabase,
+			Username:          DefaultClickHouseUsername,
+			BatchSize:         DefaultBatchSize,
+			FlushIntervalMs:   DefaultFlushIntervalMs,
+			MaxQueueItems:     DefaultMaxQueueItems,
+			MaxQueueBytes:     DefaultMaxQueueBytes,
+			MaxDiskBytes:      DefaultMaxDiskBytes,
+			MinFreeDiskBytes:  DefaultMinFreeDiskBytes,
+			CaptureBodies:     true,
+			CaptureBodiesMode: CaptureBodiesErrors,
+			StripBase64Media:  true,
+			DeltaMessages:     true,
+			MaxBodyBytes:      DefaultMaxBodyBytes,
+			DiskCheckPath:     DefaultDiskCheckPath,
 		},
 	}
 }
@@ -153,6 +195,7 @@ func (c Config) WithDefaults() Config {
 	if ch.MinFreeDiskBytes <= 0 {
 		ch.MinFreeDiskBytes = def.ClickHouse.MinFreeDiskBytes
 	}
+	ch.CaptureBodiesMode = ch.EffectiveCaptureBodiesMode()
 	if ch.MaxBodyBytes <= 0 {
 		ch.MaxBodyBytes = def.ClickHouse.MaxBodyBytes
 	}
@@ -179,6 +222,11 @@ func (c Config) Validate() error {
 	}
 	if parsed.Host == "" {
 		return fmt.Errorf("invalid clickhouse endpoint %q: host is required", ch.Endpoint)
+	}
+	switch ch.CaptureBodiesMode {
+	case CaptureBodiesErrors, CaptureBodiesAll, CaptureBodiesNone:
+	default:
+		return fmt.Errorf("invalid clickhouse capture-bodies-mode %q: must be errors, all, or none", ch.CaptureBodiesMode)
 	}
 	return nil
 }

@@ -577,6 +577,7 @@ func TestObservabilityMiddlewareExtractsBeyondStoredBodyLimit(t *testing.T) {
 	cfg := observability.DefaultConfig()
 	cfg.Enabled = true
 	cfg.ClickHouse.MaxBodyBytes = 4096
+	cfg.ClickHouse.CaptureBodiesMode = observability.CaptureBodiesAll
 
 	system := "Primary working directory: /Users/dev/Projects/gateway"
 	payload, err := json.Marshal(map[string]any{
@@ -637,6 +638,59 @@ func TestObservabilityMiddlewareExtractsBeyondStoredBodyLimit(t *testing.T) {
 		}
 		if len(got.RequestBodyJSON) != 4096 || got.BodyTruncated != 1 {
 			t.Fatalf("%s: stored body = %d bytes, truncated = %d", tc.name, len(got.RequestBodyJSON), got.BodyTruncated)
+		}
+	}
+}
+
+func TestObservabilityMiddlewareCaptureBodiesMode(t *testing.T) {
+	image := strings.Repeat("QUJD", 1024)
+	reqBody := `{"model":"claude-sonnet-4","system":"sys","messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + image + `"}}]}]}`
+	respBody := `{"model":"claude-sonnet-4","content":[{"type":"text","text":"answer"}],"echo":"data:image/png;base64,` + image + `"}`
+
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		mode   string
+		status int
+		stored bool
+	}{
+		{"", http.StatusOK, false}, // default resolves to "errors"
+		{"", http.StatusTooManyRequests, true},
+		{"", http.StatusInternalServerError, true},
+		{observability.CaptureBodiesAll, http.StatusOK, true},
+		{observability.CaptureBodiesNone, http.StatusInternalServerError, false},
+	} {
+		mock := &spyRecorder{}
+		cfg := observability.DefaultConfig()
+		cfg.Enabled = true
+		cfg.ClickHouse.CaptureBodiesMode = tc.mode
+		// Small enough that only a stripped body fits without truncation.
+		cfg.ClickHouse.MaxBodyBytes = 5000
+		engine := gin.New()
+		engine.Use(middleware.ObservabilityMiddleware(func() (observability.Recorder, observability.Config) {
+			return mock, cfg
+		}))
+		engine.POST("/v1/messages", func(c *gin.Context) {
+			c.Data(tc.status, "application/json", []byte(respBody))
+		})
+		engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody)))
+
+		got := mock.last
+		if got.SystemPrompt != "sys" || got.UserPreview != "hello" || got.ResponseText != "answer" || got.MessagesJSON == "" {
+			t.Fatalf("mode %q status %d: extracted content missing: %+v", tc.mode, tc.status, got)
+		}
+		if got.BodyTruncated != 0 {
+			t.Fatalf("mode %q status %d: body_truncated = %d", tc.mode, tc.status, got.BodyTruncated)
+		}
+		if !tc.stored {
+			if got.RequestBodyJSON != "" || got.ResponseBodyJSON != "" {
+				t.Fatalf("mode %q status %d: raw bodies were stored", tc.mode, tc.status)
+			}
+			continue
+		}
+		for _, body := range []string{got.RequestBodyJSON, got.ResponseBodyJSON} {
+			if !strings.Contains(body, "[omitted: image/png, 3 KB base64]") || strings.Contains(body, image) || !json.Valid([]byte(body)) {
+				t.Fatalf("mode %q status %d: stored body = %s", tc.mode, tc.status, body)
+			}
 		}
 	}
 }

@@ -136,6 +136,7 @@ type AsyncRecorder struct {
 	queueBytes        atomic.Int64
 
 	stream streamHub
+	deltas *sessionDeltaTracker
 
 	stateMu            sync.RWMutex
 	storagePauseReason string
@@ -157,6 +158,7 @@ func NewAsyncRecorder(cfg Config, client *Client, opts ...RecorderOption) *Async
 		diskCheckInterval: defaultDiskCheckInterval,
 		stopCh:            make(chan struct{}),
 		done:              make(chan struct{}),
+		deltas:            newSessionDeltaTracker(maxDeltaSessions),
 	}
 	if client != nil {
 		r.dbBytesFunc = client.QueryDatabaseBytes
@@ -198,7 +200,31 @@ func (r *AsyncRecorder) RecordRequest(rec RequestRecord) {
 	}
 	rec.Source = NormalizeSource(rec.Source)
 	r.publishStreamEvent(requestStreamEvent(rec))
-	r.enqueue(queuedEvent{kind: recordKindRequest, payload: rec})
+	if !r.Enabled() {
+		return
+	}
+	ch := r.cfg.ClickHouse
+	delta := ch.DeltaMessages && rec.Source == SourceLive && rec.SessionID != ""
+	if delta {
+		r.deltas.trim(&rec, r.now())
+	}
+	if ch.StripBase64Media {
+		rec.SystemPrompt = StripBase64MediaString(rec.SystemPrompt)
+		rec.MessagesJSON = StripBase64MediaString(rec.MessagesJSON)
+	}
+	if !r.enqueue(queuedEvent{kind: recordKindRequest, payload: rec}) && delta {
+		r.deltas.forget(rec.SessionID)
+	}
+}
+
+// forgetLostSessions makes sessions with unwritten rows store their full history
+// again, because later deltas would otherwise build on rows that do not exist.
+func (r *AsyncRecorder) forgetLostSessions(requests []any) {
+	for _, row := range requests {
+		if rec, ok := row.(RequestRecord); ok && rec.Source == SourceLive {
+			r.deltas.forget(rec.SessionID)
+		}
+	}
 }
 
 // RecordAttempt enqueues an upstream attempt record without blocking.
@@ -230,32 +256,35 @@ func (r *AsyncRecorder) RecordRouteEvent(rec RouteEventRecord) {
 	r.enqueue(queuedEvent{kind: recordKindRoute, payload: rec})
 }
 
-func (r *AsyncRecorder) enqueue(ev queuedEvent) {
+// enqueue reports whether the event was accepted.
+func (r *AsyncRecorder) enqueue(ev queuedEvent) bool {
 	if r == nil || !r.Enabled() {
-		return
+		return false
 	}
 	if r.storagePaused.Load() {
 		r.droppedDiskLimit.Add(1)
-		return
+		return false
 	}
 	r.enqueueMu.RLock()
 	defer r.enqueueMu.RUnlock()
 	if r.closed {
-		return
+		return false
 	}
 	// Reserve before sending so the consumer never releases bytes that were not
 	// added yet.
 	ev.bytes = estimateEventBytes(ev.payload)
 	if !r.reserveQueueBytes(ev.bytes) {
 		r.droppedQueueFull.Add(1)
-		return
+		return false
 	}
 	select {
 	case r.ch <- ev:
 		r.enqueuedTotal.Add(1)
+		return true
 	default:
 		r.queueBytes.Add(-ev.bytes)
 		r.droppedQueueFull.Add(1)
+		return false
 	}
 }
 
@@ -541,6 +570,7 @@ func (r *AsyncRecorder) flush(ctx context.Context, batches *batchSet) {
 		} else {
 			r.droppedWriteError.Add(uint64(total))
 		}
+		r.forgetLostSessions(batches.requests)
 		batches.clear()
 		return
 	}
@@ -565,6 +595,9 @@ func (r *AsyncRecorder) flush(ctx context.Context, batches *batchSet) {
 		if err := r.client.InsertBatch(ctx, t.name, t.rows); err != nil {
 			failed += uint64(len(t.rows))
 			lastErr = err
+			if t.name == TableRequests {
+				r.forgetLostSessions(t.rows)
+			}
 			log.WithError(err).WithField("table", t.name).Debug("observability: clickhouse batch insert failed")
 			continue
 		}

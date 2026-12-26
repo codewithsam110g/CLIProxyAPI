@@ -2,6 +2,8 @@ package openai
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/observability"
 )
 
@@ -86,7 +89,70 @@ func TestRecordResponsesWebsocketTurn(t *testing.T) {
 	if r.TTFTMS < 40 || r.LatencyMS < 150 {
 		t.Fatalf("unexpected timing ttft=%d latency=%d", r.TTFTMS, r.LatencyMS)
 	}
+	if r.RequestBodyJSON != "" || r.ResponseBodyJSON != "" || r.BodyTruncated != 0 {
+		t.Fatal("healthy turn stored raw bodies in the default errors mode")
+	}
+
+	// The secret check needs stored bodies, so repeat the turn in "all" mode.
+	all := &configuredObsRecorder{cfg: observability.DefaultConfig()}
+	all.cfg.ClickHouse.CaptureBodiesMode = observability.CaptureBodiesAll
+	recordResponsesWebsocketTurn(all, c, reqJSON, obsCap, collector, turnStart, firstEventAt, "gpt-5-codex", "sess-ws", "auth-codex-1", "Codex Primary", "codex", nil, nil)
+	r = all.requests[0]
+	if r.RequestBodyJSON != string(reqJSON) || !strings.Contains(r.ResponseBodyJSON, "response.completed") {
+		t.Fatalf("all mode did not store raw bodies: %+v", r)
+	}
 	if strings.Contains(r.RequestBodyJSON, "sk-ws-secret-123") || strings.Contains(r.ResponseBodyJSON, "sk-ws-secret-123") {
 		t.Fatal("WS auth secret leaked into captured body")
+	}
+}
+
+type configuredObsRecorder struct {
+	spyObsRecorder
+	cfg observability.Config
+}
+
+func (r *configuredObsRecorder) RuntimeConfig() observability.Config { return r.cfg }
+
+func TestRecordResponsesWebsocketTurnCaptureBodiesMode(t *testing.T) {
+	image := strings.Repeat("QUJD", 1024)
+	reqJSON := []byte(`{"model":"gpt-5-codex","input":[{"role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,` + image + `"}]}]}`)
+
+	for _, tc := range []struct {
+		mode   string
+		status int
+		stored bool
+	}{
+		{"", http.StatusOK, false},
+		{"", http.StatusTooManyRequests, true},
+		{"", http.StatusInternalServerError, true},
+		{observability.CaptureBodiesAll, http.StatusOK, true},
+		{observability.CaptureBodiesNone, http.StatusInternalServerError, false},
+	} {
+		rec := &configuredObsRecorder{cfg: observability.DefaultConfig()}
+		rec.cfg.ClickHouse.CaptureBodiesMode = tc.mode
+		var errMsg *interfaces.ErrorMessage
+		if tc.status != http.StatusOK {
+			errMsg = &interfaces.ErrorMessage{StatusCode: tc.status, Error: errors.New("upstream failed")}
+		}
+		collector := observability.NewResponsesEventCollector(64*1024, true)
+		collector.ObserveEvent([]byte(`{"type":"response.output_text.delta","delta":"partial"}`))
+		recordResponsesWebsocketTurn(rec, nil, reqJSON, observability.NewRequestCapture("turn"), collector, time.Now(), time.Time{}, "gpt-5-codex", "s", "", "", "", errMsg, nil)
+
+		r := rec.requests[0]
+		if int(r.StatusCode) != tc.status || r.UserPreview != "look" || r.ResponseText != "partial" || r.MessagesJSON == "" {
+			t.Fatalf("mode %q status %d: unexpected record: %+v", tc.mode, tc.status, r)
+		}
+		if !tc.stored {
+			if r.RequestBodyJSON != "" || r.ResponseBodyJSON != "" || r.BodyTruncated != 0 {
+				t.Fatalf("mode %q status %d: raw bodies were stored", tc.mode, tc.status)
+			}
+			continue
+		}
+		if !strings.Contains(r.RequestBodyJSON, "[omitted: image/png, 3 KB base64]") || strings.Contains(r.RequestBodyJSON, image) {
+			t.Fatalf("mode %q status %d: request body = %s", tc.mode, tc.status, r.RequestBodyJSON)
+		}
+		if !strings.Contains(r.ResponseBodyJSON, "partial") {
+			t.Fatalf("mode %q status %d: response body = %s", tc.mode, tc.status, r.ResponseBodyJSON)
+		}
 	}
 }

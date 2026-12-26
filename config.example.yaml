@@ -1223,8 +1223,17 @@ observability:
     max-disk-bytes: 17179869184
     # 10 GiB host free-disk reserve; writes pause cleanly when free space drops below.
     min-free-disk-bytes: 10737418240
-    # Store full unredacted request/response bodies alongside extracted messages.
+    # Allow storing raw request/response wire bodies. Extracted prompts, messages and
+    # responses are always stored.
     capture-bodies: true
+    # When raw bodies are stored: "errors" (status >= 400 only), "all", or "none".
+    # Unset means "errors", or "none" when capture-bodies is false.
+    capture-bodies-mode: "errors"
+    # Replace inline base64 images/documents with "[omitted: <mime>, <N> KB base64]".
+    strip-base64-media: true
+    # Store the full history on the first turn of a session, then only new messages
+    # and changed system prompts.
+    delta-messages: true
     # Stored raw request/response body limit (16 MiB). Requests are still read up to
     # 32 MiB for prompt, message and project extraction.
     max-body-bytes: 16777216

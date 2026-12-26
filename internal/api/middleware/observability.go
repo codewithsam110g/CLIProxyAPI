@@ -46,7 +46,7 @@ func ObservabilityMiddleware(recorderProvider func() (observability.Recorder, ob
 		if maxBodyBytes <= 0 {
 			maxBodyBytes = observability.DefaultMaxBodyBytes
 		}
-		captureBodies := cfg.ClickHouse.CaptureBodies
+		captureMode := cfg.ClickHouse.EffectiveCaptureBodiesMode()
 
 		// Extraction reads further than the stored body limit so that prompts, messages
 		// and the project survive when only the raw body has to be cut.
@@ -159,17 +159,24 @@ func ObservabilityMiddleware(recorderProvider func() (observability.Recorder, ob
 
 		var reqBodyStr, respBodyStr string
 		var bodyTruncated uint8
-		if reqTruncated || wrapper.truncated {
-			bodyTruncated = 1
-		}
-		if captureBodies {
-			reqTrunc, tReq := observability.TruncateUTF8(decodedReqBody, maxBodyBytes)
+		hasErr := errorClass != "" || errorMessage != ""
+		if observability.ShouldStoreRawBodies(captureMode, statusCode) || (captureMode == observability.CaptureBodiesErrors && hasErr) {
+			if reqTruncated || wrapper.truncated {
+				bodyTruncated = 1
+			}
+			// Strip media before truncating, while the bodies are still valid JSON.
+			storedReq, storedResp := decodedReqBody, wrapper.captured.Bytes()
+			if cfg.ClickHouse.StripBase64Media {
+				storedReq = observability.StripBase64Media(storedReq)
+				storedResp = observability.StripBase64Media(storedResp)
+			}
+			reqTrunc, tReq := observability.TruncateUTF8(storedReq, maxBodyBytes)
 			if tReq {
 				bodyTruncated = 1
 			}
 			reqBodyStr = string(reqTrunc)
 
-			respTrunc, tResp := observability.TruncateUTF8(wrapper.captured.Bytes(), maxBodyBytes)
+			respTrunc, tResp := observability.TruncateUTF8(storedResp, maxBodyBytes)
 			if tResp {
 				bodyTruncated = 1
 			}

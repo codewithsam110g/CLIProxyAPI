@@ -780,8 +780,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				obsCap.SetIdentity(passthroughSessionID, "", "", c.ClientIP())
 				obsCap.SetRouting("", "", "", modelName, "", "")
 				cliCtx = observability.WithRequestCapture(cliCtx, obsCap)
-				maxBodyBytes, captureBodies := recorderCaptureSettings(rec)
-				obsCollector = observability.NewResponsesEventCollector(maxBodyBytes, captureBodies)
+				capture := recorderCaptureSettings(rec)
+				// The turn status is only known at the end, so keep the raw events until then.
+				obsCollector = observability.NewResponsesEventCollector(capture.MaxBodyBytes, capture.CaptureBodiesMode != observability.CaptureBodiesNone)
 			}
 		}
 		cliCtx = cliproxyexecutor.WithDownstreamWebsocket(cliCtx)
